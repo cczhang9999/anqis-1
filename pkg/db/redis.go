@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"os"
@@ -50,6 +51,7 @@ func NewRedisClusterClient(conf *config.Redis) (*redislib.ClusterClient, error) 
 		Addrs:        conf.Addrs,
 		Username:     conf.Username,
 		Password:     conf.Password,
+		TLSConfig:    redisTLSConfig(conf.TLS),
 		PoolSize:     pool.PoolSize,
 		MinIdleConns: pool.MinIdleConns,
 	})
@@ -68,6 +70,7 @@ func NewRedisClient(conf *config.Redis) (*redislib.Client, error) {
 		Addr:         conf.Addrs[0],
 		Username:     conf.Username,
 		Password:     conf.Password,
+		TLSConfig:    redisTLSConfig(conf.TLS),
 		DB:           conf.DB,
 		PoolSize:     pool.PoolSize,
 		MinIdleConns: pool.MinIdleConns,
@@ -79,6 +82,13 @@ func NewRedisClient(conf *config.Redis) (*redislib.Client, error) {
 		return nil, err
 	}
 	return client, nil
+}
+
+func redisTLSConfig(enabled bool) *tls.Config {
+	if !enabled {
+		return nil
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS12}
 }
 
 func redisVaultCredentialsFile(conf *config.Redis) string {
