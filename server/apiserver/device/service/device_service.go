@@ -9,6 +9,7 @@ import (
 	"xops-aegis-guard/logger"
 	"xops-aegis-guard/pkg/aliyun"
 	"xops-aegis-guard/pkg/user"
+	alertdao "xops-aegis-guard/server/apiserver/alert/dao"
 	departmentdao "xops-aegis-guard/server/apiserver/department/dao"
 	"xops-aegis-guard/server/apiserver/device/dao"
 	"xops-aegis-guard/server/apiserver/device/model"
@@ -181,6 +182,19 @@ func Sync() error {
 	if err != nil {
 		return err
 	}
+	existing := make([]model.Device, 0)
+	accountTypes := make(map[string]struct{})
+	for _, item := range devices {
+		accountTypes[item.AccountType] = struct{}{}
+	}
+	for accountType := range accountTypes {
+		rows, err := dao.ListByAccount("aliyun", accountType)
+		if err != nil {
+			return err
+		}
+		existing = append(existing, rows...)
+	}
+	devices = selectDevicesForSync(devices, existing)
 	for _, item := range devices {
 		row := &model.Device{Provider: "aliyun"}
 		if err := copier.Copy(row, &item); err != nil {
@@ -192,8 +206,52 @@ func Sync() error {
 		}
 	}
 	logger.Infof("aliyun devices synced: count=%d", len(devices))
+	if err := pruneMissingDevices(devices); err != nil {
+		return fmt.Errorf("prune devices missing from aliyun: %w", err)
+	}
 	if err := groupruleservice.AssignUnassigned(); err != nil {
 		return fmt.Errorf("apply group rules after device sync: %w", err)
+	}
+	return nil
+}
+
+// pruneMissingDevices 让设备列表与安骑士保持一致：主机在安骑士里改名或重建后会
+// 得到新的 UUID，旧记录不会再被更新，需要清理，否则分组系统里同一个 IP 会出现
+// 新旧两个主机名。被清理设备上的告警改挂到内网 IP 相同的新设备，没有接替者时取消
+// 关联（保持在告警列表中可见）。只处理本次确实拉到设备的账号，且清理比例超过
+// 上限时放弃，避免上游返回不完整数据时误删。
+func pruneMissingDevices(pulled []aliyun.Device) error {
+	live := make(map[string]map[string]struct{})
+	for _, item := range pulled {
+		if live[item.AccountType] == nil {
+			live[item.AccountType] = make(map[string]struct{})
+		}
+		live[item.AccountType][item.UUID] = struct{}{}
+	}
+	for accountType, uuids := range live {
+		existing, err := dao.ListByAccount("aliyun", accountType)
+		if err != nil {
+			return err
+		}
+		stale := planStaleDevices(existing, uuids)
+		if len(stale) == 0 {
+			continue
+		}
+		if !staleRemovalWithinLimit(stale, len(existing)) {
+			logger.Warnf("skip pruning aliyun devices: account_type=%s stale=%d total=%d reason=too many unmatched devices would be removed", accountType, len(stale), len(existing))
+			continue
+		}
+		ids := make([]uint, 0, len(stale))
+		for _, item := range stale {
+			if err := alertdao.ReassignDevice(item.device.ID, item.replacementID); err != nil {
+				return err
+			}
+			logger.Infof("aliyun device removed: account_type=%s device_id=%d name=%s ip=%s replacement_id=%d", accountType, item.device.ID, item.device.InstanceName, item.device.PrivateIP, item.replacementID)
+			ids = append(ids, item.device.ID)
+		}
+		if err := dao.DeleteByIDs(ids); err != nil {
+			return err
+		}
 	}
 	return nil
 }

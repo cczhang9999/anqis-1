@@ -17,7 +17,9 @@ func IsNotFound(err error) bool { return errors.Is(err, gorm.ErrRecordNotFound) 
 func Upsert(device *model.Device) error {
 	var existing model.Device
 	orm := db.GetOrm()
-	err := orm.Where("provider = ? AND account_type = ? AND aliyun_uuid = ?", device.Provider, device.AccountType, device.AliyunUUID).First(&existing).Error
+	// 唯一索引包含已软删除的行，所以这里必须连同已删除的记录一起查：设备被
+	// 同步清理后又在安骑士里出现时，恢复原记录而不是新建（否则会唯一键冲突）。
+	err := orm.Unscoped().Where("provider = ? AND account_type = ? AND aliyun_uuid = ?", device.Provider, device.AccountType, device.AliyunUUID).First(&existing).Error
 	if err == gorm.ErrRecordNotFound {
 		return orm.Create(device).Error
 	}
@@ -34,7 +36,31 @@ func Upsert(device *model.Device) error {
 	if strings.TrimSpace(device.InstanceName) != "" {
 		updates["instance_name"] = device.InstanceName
 	}
-	return orm.Model(&existing).Updates(updates).Error
+	if existing.DeletedAt.Valid {
+		updates["deleted_at"] = nil
+	}
+	return orm.Unscoped().Model(&existing).Updates(updates).Error
+}
+
+// ListByAccount 返回某个来源和账号类型下的全部（未删除）设备。
+func ListByAccount(provider, accountType string) ([]model.Device, error) {
+	var rows []model.Device
+	err := db.GetOrm().Where("provider = ? AND account_type = ?", provider, accountType).Order("id ASC").Find(&rows).Error
+	return rows, err
+}
+
+// DeleteByIDs 软删除指定设备，分批执行避免占位符过多。
+func DeleteByIDs(ids []uint) error {
+	for start := 0; start < len(ids); start += 500 {
+		end := start + 500
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := db.GetOrm().Where("id IN ?", ids[start:end]).Delete(&model.Device{}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func List(limit, offset int, keyword, ip string, departmentID *uint, source string) ([]model.Device, int64, error) {
@@ -171,7 +197,9 @@ func Find(accountType, uuid, instanceID, name, privateIP string) (*model.Device,
 		// Find does not emit GORM's noisy record-not-found error log for normal
 		// best-effort association misses.
 		query := db.GetOrm().Where("provider = ? AND account_type = ? AND ("+strings.Join(conditions, " OR ")+")", args...)
-		if err := query.Limit(1).Find(&row).Error; err == nil && row.ID != 0 {
+		// 同一个 IP 在清理前可能留有新旧两条记录：优先取最近更新的一条，
+		// 更新时间相同时再按 ID 倒序，保证结果稳定。
+		if err := query.Order("updated_at DESC, id DESC").Limit(1).Find(&row).Error; err == nil && row.ID != 0 {
 			return &row, nil
 		}
 	}
