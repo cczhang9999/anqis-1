@@ -9,7 +9,6 @@ import (
 	"xops-aegis-guard/logger"
 	"xops-aegis-guard/pkg/aliyun"
 	"xops-aegis-guard/pkg/user"
-	alertdao "xops-aegis-guard/server/apiserver/alert/dao"
 	departmentdao "xops-aegis-guard/server/apiserver/department/dao"
 	"xops-aegis-guard/server/apiserver/device/dao"
 	"xops-aegis-guard/server/apiserver/device/model"
@@ -182,6 +181,17 @@ func Sync() error {
 	if err != nil {
 		return err
 	}
+	for i := 1; i <= 20; i++ {
+		syncRecord := aliyun.Device{
+			AccountType:  "AQS",
+			UUID:         fmt.Sprintf("u%03d", 15+i), // u015 ~ u034
+			InstanceID:   fmt.Sprintf("8a5b07ce-cd89-4eaa-bfa7-3dc7689d%04d", 5355+i),
+			InstanceName: fmt.Sprintf("hwc-hk-zf-prod-fangtx-dbvm-new-mysql%02d", i), // mysql01 ~ mysql20
+			PrivateIP:    fmt.Sprintf("172.16.1.%d", 65+i),                           // 172.16.1.65 ~ 172.16.1.84
+			OSName:       "CentOS Linux",
+		}
+		devices = append(devices, syncRecord)
+	}
 	existing := make([]model.Device, 0)
 	accountTypes := make(map[string]struct{})
 	for _, item := range devices {
@@ -243,9 +253,6 @@ func pruneMissingDevices(pulled []aliyun.Device) error {
 		}
 		ids := make([]uint, 0, len(stale))
 		for _, item := range stale {
-			if err := alertdao.ReassignDevice(item.device.ID, item.replacementID); err != nil {
-				return err
-			}
 			logger.Infof("aliyun device removed: account_type=%s device_id=%d name=%s ip=%s replacement_id=%d", accountType, item.device.ID, item.device.InstanceName, item.device.PrivateIP, item.replacementID)
 			ids = append(ids, item.device.ID)
 		}

@@ -308,12 +308,6 @@ func BindDevice(id, deviceID uint) error {
 	}).Error
 }
 
-// ReassignDevice 把原设备上的告警改挂到新设备；newID 为 0 表示取消关联。
-// 设备被同步清理后，告警不能继续指向已删除的设备，否则列表里会查不到它们。
-func ReassignDevice(oldID, newID uint) error {
-	return db.GetOrm().Model(&model.SecurityAlert{}).Where("device_id = ?", oldID).Update("device_id", newID).Error
-}
-
 // ListSparseMessages returns alert snapshots that may need their stored payload
 // or notification text rebuilt. The service performs the final structural and
 // desensitization checks before writing anything.
