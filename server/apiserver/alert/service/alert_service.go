@@ -33,10 +33,11 @@ import (
 )
 
 type Service struct {
-	clients  *aliyun.Clients
-	masker   *desensitize.Masker
-	cursor   *redisstore.Store
-	notifier *robotapi.Notifier
+	clients            *aliyun.Clients
+	masker             *desensitize.Masker
+	cursor             *redisstore.Store
+	notifier           *robotapi.Notifier
+	notificationMaxAge time.Duration
 }
 
 const (
@@ -49,11 +50,15 @@ const (
 var instance *Service
 
 func Init(clients *aliyun.Clients, masker *desensitize.Masker, notifiers ...*robotapi.Notifier) {
+	InitWithNotificationMaxAge(clients, masker, 72*time.Hour, notifiers...)
+}
+
+func InitWithNotificationMaxAge(clients *aliyun.Clients, masker *desensitize.Masker, notificationMaxAge time.Duration, notifiers ...*robotapi.Notifier) {
 	var notifier *robotapi.Notifier
 	if len(notifiers) > 0 {
 		notifier = notifiers[0]
 	}
-	instance = &Service{clients: clients, masker: masker, cursor: redisstore.New(), notifier: notifier}
+	instance = &Service{clients: clients, masker: masker, cursor: redisstore.New(), notifier: notifier, notificationMaxAge: notificationMaxAge}
 	deviceservice.Init(clients)
 }
 
@@ -884,6 +889,17 @@ func (s *Service) collectIncidents() error {
 func (s *Service) notifyCollected(row *alertmodel.SecurityAlert, result alertdao.UpsertResult) {
 	if row == nil || !result.Changed() {
 		return
+	}
+	providerTime := row.LastProviderTime
+	if providerTime == nil {
+		providerTime = row.FirstProviderTime
+	}
+	if s.notificationMaxAge > 0 && providerTime != nil {
+		age := time.Since(*providerTime)
+		if age > s.notificationMaxAge {
+			logger.Infof("collected alert notification skipped: alert_id=%d reason=provider event older than max age provider_time=%s age=%s max_age=%s", row.ID, providerTime.Format(time.RFC3339), age.Round(time.Second), s.notificationMaxAge)
+			return
+		}
 	}
 	force := result.NewAlert || result.ContentChanged || row.AlertType != "suspicious_event"
 	allowed, err := s.cursor.ClaimNotification(row.Fingerprint, repeatedNotificationInterval, force)

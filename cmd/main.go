@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"os"
+	"time"
 
 	"xops-aegis-guard/config"
 	"xops-aegis-guard/desensitize"
@@ -45,9 +46,9 @@ func main() {
 	}
 	defer db.RedisClose()
 	cache.Default = rediscache.NewCache(db.RedisUniversalClient())
-    if db.VaultEnabled(conf.Database) {
-    	logger.Info("[Vault] skip database migrations for dynamic credentials")
-   	} else {
+	if db.VaultEnabled(conf.Database) {
+		logger.Info("[Vault] skip database migrations for dynamic credentials")
+	} else {
 		initModel()
 	}
 	masker := desensitize.NewMasker(conf.Desensitize)
@@ -57,7 +58,7 @@ func main() {
 		os.Exit(1)
 	}
 	validator.InitValidate()
-	alertservice.Init(clients, masker, robotapi.NewNotifier(conf.Robot))
+	alertservice.InitWithNotificationMaxAge(clients, masker, time.Duration(conf.AlertNotify.MaxAgeHours)*time.Hour, robotapi.NewNotifier(conf.Robot))
 	scheduler := task.StartJob()
 	defer scheduler.Stop()
 

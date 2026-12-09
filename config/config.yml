@@ -64,5 +64,9 @@ robot:
   source_name: "安骑士聚合告警"
   timeout_seconds: 10
 
+# 超过此期限的旧告警仍会入库并保留审计记录，但不发送即时群通知。
+alert_notification:
+  max_age_hours: 72
+
 desensitize:
   enabled: true

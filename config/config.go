@@ -19,7 +19,13 @@ type Config struct {
 	Logger      *zaplog.LoggerConfig `mapstructure:"logger"`
 	Aliyun      []Aliyun             `mapstructure:"aliyun"`
 	Robot       Robot                `mapstructure:"robot"`
+	AlertNotify AlertNotify          `mapstructure:"alert_notification"`
 	Desensitize *Desensitize         `mapstructure:"desensitize"`
+}
+
+// AlertNotify controls which collected alerts are sent immediately.
+type AlertNotify struct {
+	MaxAgeHours int `mapstructure:"max_age_hours"`
 }
 
 type Server struct {
@@ -154,6 +160,9 @@ func Load(path string) (*Config, error) {
 	zaplog.InitLoggerConfig(c.Logger)
 	if c.Robot.TimeoutSeconds <= 0 {
 		c.Robot.TimeoutSeconds = 10
+	}
+	if c.AlertNotify.MaxAgeHours <= 0 {
+		c.AlertNotify.MaxAgeHours = 72
 	}
 	if c.Database.MaxOpen <= 0 {
 		c.Database.MaxOpen = 20
