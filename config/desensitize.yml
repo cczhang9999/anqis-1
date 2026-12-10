@@ -53,7 +53,7 @@ text_rules:
     commands: ["redis-cli"]
     parameters: ["-a"]
   - type: attached
-    commands: ["mysql", "mysqldump", "mysqladmin"]
+    commands: ["mysql", "mysqldump", "mysqlpump", "mysqladmin"]
     parameters: ["-p"]
   - type: url
 # 新写法可使用 regex，必须以 (?P<password>...) 标注需要屏蔽的部分：

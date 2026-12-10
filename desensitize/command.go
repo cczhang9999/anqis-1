@@ -32,7 +32,7 @@ func defaultTextRules() []config.TextRule {
 		{Type: "argument", Parameters: []string{"--password", "--passwd"}},
 		{Type: "argument", Commands: []string{"sshpass"}, Parameters: []string{"-p"}},
 		{Type: "argument", Commands: []string{"redis-cli"}, Parameters: []string{"-a"}},
-		{Type: "attached", Commands: []string{"mysql", "mysqldump", "mysqladmin"}, Parameters: []string{"-p"}},
+		{Type: "attached", Commands: []string{"mysql", "mysqldump", "mysqlpump", "mysqladmin"}, Parameters: []string{"-p"}},
 		{Type: "url"},
 	}
 }
@@ -314,7 +314,7 @@ func shellWords(value string) []shellWord {
 			i += len("：")
 			continue
 		}
-		if strings.ContainsRune("\n\r", rune(value[i])) || (strings.ContainsRune(";|&><()", rune(value[i])) && (i+1 == len(value) || strings.ContainsRune(" \t\n\r;|&><()", rune(value[i+1])))) {
+		if strings.ContainsRune("\n\r;|&><()", rune(value[i])) {
 			words = append(words, shellWord{textSpan{i, i + 1}, true})
 			i++
 			continue
@@ -337,7 +337,7 @@ func shellWords(value string) []shellWord {
 				}
 			} else if c == '\'' || c == '"' {
 				quote = c
-			} else if strings.ContainsRune(" \t\n\r", rune(c)) || (strings.HasPrefix(value[i:], "：") && !strings.ContainsAny(value[start:i], "=:")) {
+			} else if strings.ContainsRune(" \t\n\r;|&><()", rune(c)) || (strings.HasPrefix(value[i:], "：") && !strings.ContainsAny(value[start:i], "=:")) {
 				break
 			}
 			i++
