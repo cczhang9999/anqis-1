@@ -17,6 +17,7 @@ import (
 	alertdao "xops-aegis-guard/server/apiserver/alert/dao"
 	alertmodel "xops-aegis-guard/server/apiserver/alert/model"
 	alertservice "xops-aegis-guard/server/apiserver/alert/service"
+	"xops-aegis-guard/server/apiserver/assignmentnotice"
 	"xops-aegis-guard/server/apiserver/base/router"
 	departmentmodel "xops-aegis-guard/server/apiserver/department/model"
 	devicedao "xops-aegis-guard/server/apiserver/device/dao"
@@ -45,9 +46,9 @@ func main() {
 	}
 	defer db.RedisClose()
 	cache.Default = rediscache.NewCache(db.RedisUniversalClient())
-    if db.VaultEnabled(conf.Database) {
-    	logger.Info("[Vault] skip database migrations for dynamic credentials")
-   	} else {
+	if db.VaultEnabled(conf.Database) {
+		logger.Info("[Vault] skip database migrations for dynamic credentials")
+	} else {
 		initModel()
 	}
 	masker := desensitize.NewMasker(conf.Desensitize)
@@ -58,6 +59,7 @@ func main() {
 	}
 	validator.InitValidate()
 	alertservice.Init(clients, masker, robotapi.NewNotifier(conf.Robot))
+	assignmentnotice.Init(robotapi.NewNotifier(conf.Robot))
 	scheduler := task.StartJob()
 	defer scheduler.Stop()
 
@@ -79,6 +81,7 @@ func initModel() error {
 	}
 	if err := db.GetOrm().AutoMigrate(
 		&departmentmodel.Department{},
+		&assignmentnotice.Notice{},
 		&devicemodel.Device{},
 		&alertmodel.SecurityAlert{},
 		&alertmodel.AlertOccurrence{},

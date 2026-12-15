@@ -9,6 +9,7 @@ import (
 	"xops-aegis-guard/logger"
 	"xops-aegis-guard/pkg/redisstore"
 	alertservice "xops-aegis-guard/server/apiserver/alert/service"
+	"xops-aegis-guard/server/apiserver/assignmentnotice"
 )
 
 const (
@@ -25,6 +26,9 @@ func StartJob() *cron.Cron {
 	}
 	if _, err := scheduler.AddFunc(deviceSchedule, syncDevices); err != nil {
 		logger.Errorf("register device task failed: %v", err)
+	}
+	if _, err := scheduler.AddFunc("*/10 * * * * *", processAssignmentNotices); err != nil {
+		logger.Errorf("register assignment notice task failed: %v", err)
 	}
 	scheduler.Start()
 	logger.Infof("internal task scheduler started: alert_schedule=%s device_schedule=%s", alertSchedule, deviceSchedule)
@@ -67,4 +71,15 @@ func RunDeviceSync() error {
 		return fmt.Errorf("refresh sparse alert messages: %w", err)
 	}
 	return nil
+}
+
+func processAssignmentNotices() {
+	release, err := redisstore.New().AcquireNamedLock("assignment-notices", 5*time.Minute)
+	if err != nil {
+		return
+	}
+	defer release()
+	if err := assignmentnotice.ProcessDue(); err != nil {
+		logger.Errorf("process assignment notices: %v", err)
+	}
 }
