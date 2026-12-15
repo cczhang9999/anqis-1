@@ -1771,7 +1771,16 @@ func buildIncidentAlertMessage(item aliyun.Incident, payload map[string]any, dev
 			fallback = append(fallback, "资产："+messageValue(device.InstanceName))
 		}
 		if device.PrivateIP != "" && !hasIncidentLine(lines, "ip：") {
-			fallback = append(fallback, "ip："+messageValue(device.PrivateIP))
+			if !hasIncidentLine(lines, "资产：") {
+				fallback = append(fallback, "ip："+messageValue(device.PrivateIP))
+			} else {
+				for i, line := range lines {
+					if device.InstanceName != "" && line == "资产："+messageValue(device.InstanceName) {
+						lines = append(lines[:i+1], append([]string{"ip：" + messageValue(device.PrivateIP)}, lines[i+1:]...)...)
+						break
+					}
+				}
+			}
 		}
 		lines = append(fallback, lines...)
 	}
@@ -2082,10 +2091,6 @@ func formatMessageTime(value any) string {
 func incidentContentLines(payload map[string]any) []string {
 	lines := make([]string, 0)
 	alertDetails := mapSlice(payload["AlertDetails"])
-	for _, alert := range alertDetails {
-		lines = append(lines, incidentAlertContentLines(alert)...)
-	}
-	detailLineCount := len(lines)
 	for _, asset := range mapSlice(payload["Assets"]) {
 		assetName := incidentAssetName(asset)
 		privateIP := incidentHostIP(asset)
@@ -2099,6 +2104,12 @@ func incidentContentLines(payload map[string]any) []string {
 		if command != "" {
 			lines = append(lines, "命令："+messageValue(command))
 		}
+	}
+	detailLineCount := 0
+	for _, alert := range alertDetails {
+		detail := incidentAlertContentLines(alert)
+		detailLineCount += len(detail)
+		lines = append(lines, detail...)
 	}
 	if detailLineCount == 0 {
 		for _, key := range []string{"Content", "Description", "IncidentDescription", "Desc"} {
@@ -2138,8 +2149,6 @@ func incidentAlertContentLines(alert map[string]any) []string {
 	}
 
 	lines := make([]string, 0, 12)
-	assetName := incidentAssetName(content)
-	privateIP := incidentHostIP(content)
 	username := findValue(content, "username", "user_name", "UserName")
 	command := findValue(content, "Command", "Cmdline", "CmdLine", "CommandLine", "ProcessCommandLine", "cmdline", "command_line", "dump_cmdline")
 	if command == "" {
@@ -2153,12 +2162,6 @@ func incidentAlertContentLines(alert map[string]any) []string {
 	riskReason := findValue(content, "dump_risk_reason", "risk_reason", "RiskReason")
 	dumpTime := findValue(content, "dump_time", "DumpTime")
 	description := findValue(content, "AlertDesc", "AlertDescription", "alert_description", "Description", "description")
-	if usefulIncidentValue(assetName) != "" {
-		lines = append(lines, "资产："+messageValue(assetName))
-	}
-	if usefulIncidentValue(privateIP) != "" {
-		lines = append(lines, "ip："+messageValue(privateIP))
-	}
 	if usefulIncidentValue(username) != "" {
 		lines = append(lines, "用户："+messageValue(username))
 	}
