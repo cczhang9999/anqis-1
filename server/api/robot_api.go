@@ -37,6 +37,50 @@ func (n *Notifier) Enabled() bool {
 	return n != nil && n.cfg.Enabled
 }
 
+// NotifyTelegram sends alerts directly using the robot configuration.
+func (n *Notifier) NotifyTelegram(ctx context.Context, text string) error {
+	if !n.Enabled() {
+		return fmt.Errorf("机器人通知未启用")
+	}
+	token := strings.TrimSpace(n.cfg.TelegramToken)
+	if token == "" {
+		return fmt.Errorf("未配置 robot.telegram_token")
+	}
+	chatID := strings.TrimSpace(n.cfg.TelegramChatID)
+	if chatID == "" {
+		return fmt.Errorf("未配置 robot.telegram_chat_id")
+	}
+	return n.sendTelegram(ctx, "https://api.telegram.org", token, chatID, text)
+}
+
+func (n *Notifier) sendTelegram(ctx context.Context, baseURL, token, chatID, text string) error {
+	body, err := stdjson.Marshal(map[string]string{"chat_id": chatID, "text": truncateRobotMessage(text)})
+	if err != nil {
+		return fmt.Errorf("编码 Telegram 消息失败")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/bot"+token+"/sendMessage", bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("创建 Telegram 请求失败")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := n.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("Telegram 请求失败")
+	}
+	defer resp.Body.Close()
+	var result struct {
+		OK        bool `json:"ok"`
+		ErrorCode int  `json:"error_code"`
+	}
+	if err := stdjson.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&result); err != nil {
+		return fmt.Errorf("解析 Telegram 响应失败，HTTP %d", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !result.OK {
+		return fmt.Errorf("Telegram 发送失败，HTTP %d，错误码 %d", resp.StatusCode, result.ErrorCode)
+	}
+	return nil
+}
+
 func (n *Notifier) Notify(ctx context.Context, robotID int, text string) error {
 	if !n.Enabled() {
 		return fmt.Errorf("机器人通知robot:enabled未启用")

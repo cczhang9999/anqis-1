@@ -63,6 +63,8 @@ robot:
   url: "http://127.0.0.1:30038"
   source_name: "安骑士聚合告警"
   timeout_seconds: 10
+  telegram_token: "9044833119:AAHiEedhBVtnMzjslNgLjQU9SOQN_C3-cOg"
+  telegram_chat_id: "@hhhh444ggg"
 
 desensitize:
   enabled: true

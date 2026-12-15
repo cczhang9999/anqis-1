@@ -81,6 +81,8 @@ type Robot struct {
 	URL            string `mapstructure:"url"`
 	SourceName     string `mapstructure:"source_name"`
 	TimeoutSeconds int    `mapstructure:"timeout_seconds"`
+	TelegramToken  string `mapstructure:"telegram_token"`
+	TelegramChatID string `mapstructure:"telegram_chat_id"`
 }
 
 type Desensitize struct {
