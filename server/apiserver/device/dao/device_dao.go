@@ -335,13 +335,14 @@ func ApplyRuleAssignments(assignments []RuleAssignment, stale []model.Device, as
 }
 
 // AssignDepartment 人工分配主机到部门；departmentID 为 0 表示交还给规则。
-func AssignDepartment(id, departmentID uint, operator string) error {
+func AssignDepartment(id, departmentID uint, operator string) (bool, error) {
 	return BatchAssignDepartment([]uint{id}, departmentID, operator)
 }
 
 // BatchAssignDepartment locks the previous owners and records notification work atomically.
-func BatchAssignDepartment(ids []uint, departmentID uint, operator string) error {
-	return db.GetOrm().Transaction(func(tx *gorm.DB) error {
+func BatchAssignDepartment(ids []uint, departmentID uint, operator string) (bool, error) {
+	var notificationPending bool
+	err := db.GetOrm().Transaction(func(tx *gorm.DB) error {
 		var devices []model.Device
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id IN ?", ids).Order("id").Find(&devices).Error; err != nil {
 			return err
@@ -350,11 +351,25 @@ func BatchAssignDepartment(ids []uint, departmentID uint, operator string) error
 		for _, d := range devices {
 			changes = append(changes, assignmentnotice.Change{DeviceID: d.ID, OldDepartmentID: d.DepartmentID, NewDepartmentID: departmentID})
 		}
+		var changedIDs []uint
+		for _, change := range changes {
+			if change.NewDepartmentID != 0 && change.OldDepartmentID != change.NewDepartmentID {
+				changedIDs = append(changedIDs, change.DeviceID)
+			}
+		}
+		if len(changedIDs) > 0 {
+			var count int64
+			if err := tx.Table("security_alerts").Where("device_id IN ? AND status <> ?", changedIDs, "confirmed").Count(&count).Error; err != nil {
+				return err
+			}
+			notificationPending = count > 0
+		}
 		if err := tx.Model(&model.Device{}).Where("id IN ?", ids).Updates(assignFields(departmentID, operator)).Error; err != nil {
 			return err
 		}
 		return assignmentnotice.Enqueue(tx, changes, operator, time.Now())
 	})
+	return notificationPending && err == nil, err
 }
 
 // assignFields 生成归属字段：部门为空时清空来源，交给下一次规则执行。

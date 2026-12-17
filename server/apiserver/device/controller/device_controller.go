@@ -103,8 +103,8 @@ func AssignDeviceDepartment(ctx *gin.Context) {
 	if httper.BindAndCheck(ctx, req) {
 		return
 	}
-	err := service.AssignDepartment(req)
-	httper.HandleResponse(ctx, err, map[string]interface{}{"status": "assigned"})
+	pending, err := service.AssignDepartment(req)
+	httper.HandleResponse(ctx, err, map[string]interface{}{"status": "assigned", "notification_pending": pending})
 }
 
 func BatchAssignDeviceDepartment(ctx *gin.Context) {
@@ -113,8 +113,8 @@ func BatchAssignDeviceDepartment(ctx *gin.Context) {
 	if httper.BindAndCheck(ctx, req) {
 		return
 	}
-	err := service.BatchAssignDepartment(req)
-	httper.HandleResponse(ctx, err, map[string]interface{}{"status": "assigned", "count": len(req.IDs)})
+	pending, err := service.BatchAssignDepartment(req)
+	httper.HandleResponse(ctx, err, map[string]interface{}{"status": "assigned", "count": len(req.IDs), "notification_pending": pending})
 }
 
 func SyncDevices(ctx *gin.Context) {

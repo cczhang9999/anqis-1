@@ -138,24 +138,24 @@ func Delete(req *val.DeleteDeviceReq) error {
 	return dao.Delete(req.ID)
 }
 
-func AssignDepartment(req *val.AssignDepartmentReq) error {
+func AssignDepartment(req *val.AssignDepartmentReq) (bool, error) {
 	if _, err := dao.Get(req.ID); err != nil {
-		return err
+		return false, err
 	}
 	// 0 是未分组，允许人工将设备从部门移回未分组（交还给规则）。
 	if req.DepartmentID == 0 {
 		return dao.AssignDepartment(req.ID, 0, operatorName(req.AuthUser))
 	}
 	if _, err := departmentdao.Get(req.DepartmentID); err != nil {
-		return err
+		return false, err
 	}
 	return dao.AssignDepartment(req.ID, req.DepartmentID, operatorName(req.AuthUser))
 }
 
-func BatchAssignDepartment(req *val.BatchAssignDepartmentReq) error {
+func BatchAssignDepartment(req *val.BatchAssignDepartmentReq) (bool, error) {
 	if req.DepartmentID != 0 {
 		if _, err := departmentdao.Get(req.DepartmentID); err != nil {
-			return err
+			return false, err
 		}
 	}
 	return dao.BatchAssignDepartment(req.IDs, req.DepartmentID, operatorName(req.AuthUser))
