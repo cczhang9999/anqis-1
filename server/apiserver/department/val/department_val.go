@@ -71,6 +71,9 @@ func (r *SaveDepartmentReq) Check() []error {
 	if r.RobotID < 0 {
 		errs = append(errs, fmt.Errorf("机器人ID不能小于0"))
 	}
+	if r.TGRobotID != nil && *r.TGRobotID < 0 {
+		errs = append(errs, fmt.Errorf("TG告警群机器人ID不能小于0"))
+	}
 	if len(r.MemberIDs) > 0 && string(r.MemberIDs) != "null" {
 		var memberIDs []int
 		if err := jsonutil.Unmarshal([]byte(r.MemberIDs), &memberIDs); err != nil {

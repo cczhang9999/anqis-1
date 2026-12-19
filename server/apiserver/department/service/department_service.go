@@ -60,6 +60,9 @@ func Update(req *val.SaveDepartmentReq) (*model.Department, error) {
 		return nil, err
 	}
 	row.ID = req.ID
+	if req.TGRobotID == nil {
+		row.TGRobotID = existing.TGRobotID
+	}
 	if strings.TrimSpace(row.Code) == "" {
 		row.Code = existing.Code
 	}

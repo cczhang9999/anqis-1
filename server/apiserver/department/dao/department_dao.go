@@ -84,3 +84,10 @@ func Delete(id uint) error {
 		return tx.Delete(&model.Department{}, id).Error
 	})
 }
+
+// ListWithTGRobot 返回已启用且绑定了 TG 告警群的部门。
+func ListWithTGRobot() ([]model.Department, error) {
+	var rows []model.Department
+	err := db.GetOrm().Where("enabled = ? AND tg_robot_id > 0", true).Order("id").Find(&rows).Error
+	return rows, err
+}

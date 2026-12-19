@@ -171,3 +171,29 @@ func (s *Store) AcquireNamedLock(name string, ttl time.Duration) (func(), error)
 		_, _ = cache.CompareAndDelete(key, token)
 	}, nil
 }
+
+const tgRemindPrefix = "xops-aegis-guard:tg-remind:"
+
+// TGRemindDue 返回该告警在 ttl 窗口内是否还没有向 TG 群提醒过。
+func (s *Store) TGRemindDue(identity string) (bool, error) {
+	if s == nil {
+		return false, ErrUnavailable
+	}
+	var sentAt int64
+	err := cache.Get(tgRemindPrefix+identity, &sentAt)
+	if cache.IsMissing(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read tg remind state: %w", err)
+	}
+	return false, nil
+}
+
+// MarkTGReminded 在提醒发送成功后记录，ttl 内不再重复提醒。
+func (s *Store) MarkTGReminded(identity string, ttl time.Duration) error {
+	if s == nil {
+		return ErrUnavailable
+	}
+	return cache.Set(tgRemindPrefix+identity, time.Now().Unix(), ttl)
+}

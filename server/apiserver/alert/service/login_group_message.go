@@ -72,7 +72,7 @@ func buildLoginAlertMessage(info loginAlertInfo, payload, legacy map[string]any,
 	}
 	return strings.Join([]string{
 		loginMessageField("告警时间", loginTime(firstNonEmptyMessage(
-			value("LatestTimeStamp", "LastTimeStamp", "LastTimestamp", "LatestTime", "LastTime", "OccurrenceTime", "OccurrenceTimeStamp", "AlertTime", "alert_time", "FirstTime", "CreateTime", "告警时间", "首次发生时间"), info.alertTime))),
+			value("LatestTimeStamp", "LastTimeStamp", "LastTimestamp", "LatestTime", "LastTime", "OccurrenceTime", "OccurrenceTimeStamp", "AlertTime", "alert_time", "UpdateTime", "FirstTime", "CreateTime", "告警时间", "首次发生时间"), info.alertTime))),
 		loginMessageField("日志时间", loginTime(value("LogTimeStamp", "log_timestamp", "LogTime", "log_time", "日志时间戳", "日志时间", "登录时间"))),
 		loginMessageField("告警名", info.title),
 		loginMessageField("事件 ID", firstNonEmptyMessage(value("SecurityEventIds", "SecurityEventID", "EventID", "event_id", "事件 ID", "事件ID"), info.providerID)),

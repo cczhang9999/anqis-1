@@ -15,6 +15,7 @@ import (
 const (
 	alertSchedule  = "0 * * * * *"   // 每分钟第 0 秒
 	deviceSchedule = "0 */5 * * * *" // 每 5 分钟第 0 秒
+	tgSchedule     = "0 */5 * * * *" // 超过 30 分钟未确认的告警提醒到部门 TG 群，每 5 分钟扫描
 )
 
 // StartJob starts all in-process scheduled jobs, matching the
@@ -29,6 +30,9 @@ func StartJob() *cron.Cron {
 	}
 	if _, err := scheduler.AddFunc("*/10 * * * * *", processAssignmentNotices); err != nil {
 		logger.Errorf("register assignment notice task failed: %v", err)
+	}
+	if _, err := scheduler.AddFunc(tgSchedule, remindTG); err != nil {
+		logger.Errorf("register tg remind task failed: %v", err)
 	}
 	scheduler.Start()
 	logger.Infof("internal task scheduler started: alert_schedule=%s device_schedule=%s", alertSchedule, deviceSchedule)
@@ -81,5 +85,18 @@ func processAssignmentNotices() {
 	defer release()
 	if err := assignmentnotice.ProcessDue(); err != nil {
 		logger.Errorf("process assignment notices: %v", err)
+	}
+}
+
+// remindTG 扫描绑定了 TG 告警群的部门，把超过 30 分钟无人确认的告警提醒到 TG 群。
+// 用分布式锁避免多副本重复发送。
+func remindTG() {
+	release, err := redisstore.New().AcquireNamedLock("tg-remind", 4*time.Minute)
+	if err != nil {
+		return
+	}
+	defer release()
+	if err := alertservice.RemindUnconfirmedToTG(); err != nil {
+		logger.Errorf("tg remind task failed: %v", err)
 	}
 }

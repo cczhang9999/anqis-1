@@ -184,6 +184,15 @@ func Save(row *model.Device) error { return db.GetOrm().Save(row).Error }
 func Delete(id uint) error { return db.GetOrm().Delete(&model.Device{}, id).Error }
 
 func Find(accountType, uuid, instanceID, name, privateIP string) (*model.Device, error) {
+	row, err := FindInAccount(accountType, uuid, instanceID, name, privateIP)
+	if err == nil || !IsNotFound(err) {
+		return row, err
+	}
+	return FindUniqueAliyunDeviceByName(name)
+}
+
+// FindInAccount only searches the requested account type.
+func FindInAccount(accountType, uuid, instanceID, name, privateIP string) (*model.Device, error) {
 	var row model.Device
 	conditions := make([]string, 0, 5)
 	args := []any{"aliyun", accountType}
@@ -200,11 +209,34 @@ func Find(accountType, uuid, instanceID, name, privateIP string) (*model.Device,
 		query := db.GetOrm().Where("provider = ? AND account_type = ? AND ("+strings.Join(conditions, " OR ")+")", args...)
 		// 同一个 IP 在清理前可能留有新旧两条记录：优先取最近更新的一条，
 		// 更新时间相同时再按 ID 倒序，保证结果稳定。
-		if err := query.Order("updated_at DESC, id DESC").Limit(1).Find(&row).Error; err == nil && row.ID != 0 {
+		if err := query.Order("updated_at DESC, id DESC").Limit(1).Find(&row).Error; err != nil {
+			return nil, err
+		}
+		if row.ID != 0 {
 			return &row, nil
 		}
 	}
 	return nil, gorm.ErrRecordNotFound
+}
+
+var ErrAmbiguousDevice = errors.New("multiple devices match instance name")
+
+// FindUniqueAliyunDeviceByName 跨账号类型按实例名查询阿里云设备，仅在匹配结果唯一时返回。
+func FindUniqueAliyunDeviceByName(name string) (*model.Device, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var rows []model.Device
+	if err := db.GetOrm().Where("provider = ? AND instance_name = ?", "aliyun", name).Limit(2).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) > 1 {
+		return nil, ErrAmbiguousDevice
+	}
+	if len(rows) == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return &rows[0], nil
 }
 
 // SourceStats 按归属来源统计主机数，供分组规则页的统计卡使用。
