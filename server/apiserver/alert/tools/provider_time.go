@@ -63,3 +63,50 @@ func parseTime(value any) *time.Time {
 	}
 	return nil
 }
+
+// IncidentLatestTime reads occurrence times from individual Cloud SIEM alerts.
+func IncidentLatestTime(payload map[string]any, fallback *time.Time) *time.Time {
+	var latest *time.Time
+	for _, detail := range incidentDetails(payload) {
+		if t := IncidentDetailTime(detail); t != nil && (latest == nil || t.After(*latest)) {
+			latest = t
+		}
+	}
+	if latest != nil {
+		return latest
+	}
+	if created, ok := valueFold(payload, "CreateTime"); ok {
+		if t := parseTime(created); t != nil {
+			return t
+		}
+	}
+	return fallback
+}
+
+func IncidentDetailTime(detail map[string]any) *time.Time {
+	for _, key := range []string{"OccurTime", "occur_time"} {
+		if value, ok := valueFold(detail, key); ok {
+			if t := parseTime(value); t != nil {
+				return t
+			}
+		}
+	}
+	return nil
+}
+
+func incidentDetails(payload map[string]any) []map[string]any {
+	switch details := payload["AlertDetails"].(type) {
+	case []map[string]any:
+		return details
+	case []any:
+		rows := make([]map[string]any, 0, len(details))
+		for _, detail := range details {
+			if row, ok := detail.(map[string]any); ok {
+				rows = append(rows, row)
+			}
+		}
+		return rows
+	default:
+		return nil
+	}
+}

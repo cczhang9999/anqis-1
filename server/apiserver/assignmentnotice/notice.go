@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"gorm.io/gorm"
 	"xops-aegis-guard/pkg/db"
 	department "xops-aegis-guard/server/apiserver/department/model"
 	device "xops-aegis-guard/server/apiserver/device/model"
@@ -36,8 +35,8 @@ func (Notice) TableName() string { return "assignment_notices" }
 
 type Change struct{ DeviceID, OldDepartmentID, NewDepartmentID uint }
 
-// Enqueue must run in the same transaction as the assignment.
-func Enqueue(tx *gorm.DB, changes []Change, operator string, now time.Time) error {
+// Enqueue persists notifications after the assignment commits.
+func Enqueue(changes []Change, operator string, now time.Time) error {
 	type key struct{ old, new uint }
 	groups := map[key][]uint{}
 	for _, c := range changes {
@@ -46,17 +45,19 @@ func Enqueue(tx *gorm.DB, changes []Change, operator string, now time.Time) erro
 			groups[k] = append(groups[k], c.DeviceID)
 		}
 	}
+	notices := make([]Notice, 0, len(groups))
 	for k, ids := range groups {
 		data, err := json.Marshal(ids)
 		if err != nil {
 			return err
 		}
 		n := Notice{CreatedAt: now, OldDepartmentID: k.old, NewDepartmentID: k.new, DeviceIDs: string(data), Operator: operator, Status: "pending", NextAttemptAt: now}
-		if err := tx.Create(&n).Error; err != nil {
-			return err
-		}
+		notices = append(notices, n)
 	}
-	return nil
+	if len(notices) == 0 {
+		return nil
+	}
+	return db.GetOrm().Create(&notices).Error
 }
 
 type Sender interface {

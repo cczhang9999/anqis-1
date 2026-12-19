@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -173,64 +174,43 @@ func operatorName(authUser *user.AuthUser) string {
 	return name
 }
 
-func Sync() error {
+func Sync(ctx context.Context) error {
 	if syncInstance == nil || syncInstance.clients == nil {
 		return errors.New("device service is not initialized")
 	}
-	devices, err := syncInstance.clients.PullDevices(1000, 0)
+	devices, err := syncInstance.clients.PullDevices(ctx, 1000, 0)
 	if err != nil {
 		return err
 	}
-	for i := 1; i <= 20; i++ {
-		syncRecord := aliyun.Device{
-			AccountType:  "AQS",
-			UUID:         fmt.Sprintf("u%03d", 15+i), // u015 ~ u034
-			InstanceID:   fmt.Sprintf("8a5b07ce-cd89-4eaa-bfa7-3dc7689d%04d", 5355+i),
-			InstanceName: fmt.Sprintf("hwc-hk-zf-prod-fangtx-dbvm-new-mysql%02d", i), // mysql01 ~ mysql20
-			PrivateIP:    fmt.Sprintf("172.16.1.%d", 65+i),                           // 172.16.1.65 ~ 172.16.1.84
-			OSName:       "CentOS Linux",
-		}
-		devices = append(devices, syncRecord)
-	}
-	existing := make([]model.Device, 0)
-	accountTypes := make(map[string]struct{})
 	for _, item := range devices {
-		accountTypes[item.AccountType] = struct{}{}
-	}
-	for accountType := range accountTypes {
-		rows, err := dao.ListByAccount("aliyun", accountType)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		existing = append(existing, rows...)
-	}
-	devices = selectDevicesForSync(devices, existing)
-	for _, item := range devices {
 		row := &model.Device{Provider: "aliyun"}
 		if err := copier.Copy(row, &item); err != nil {
 			return err
 		}
 		row.AliyunUUID = item.UUID
-		if err := dao.Upsert(row); err != nil {
+		if err := dao.Upsert(ctx, row); err != nil {
 			return err
 		}
 	}
 	logger.Infof("aliyun devices synced: count=%d", len(devices))
-	if err := pruneMissingDevices(devices); err != nil {
+	if err := pruneMissingDevices(ctx, devices); err != nil {
 		return fmt.Errorf("prune devices missing from aliyun: %w", err)
 	}
-	if err := groupruleservice.AssignUnassigned(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := groupruleservice.AssignUnassigned(ctx); err != nil {
 		return fmt.Errorf("apply group rules after device sync: %w", err)
 	}
 	return nil
 }
 
-// pruneMissingDevices 让设备列表与安骑士保持一致：主机在安骑士里改名或重建后会
-// 得到新的 UUID，旧记录不会再被更新，需要清理，否则分组系统里同一个 IP 会出现
-// 新旧两个主机名。被清理设备上的告警改挂到内网 IP 相同的新设备，没有接替者时取消
-// 关联（保持在告警列表中可见）。只处理本次确实拉到设备的账号，且清理比例超过
-// 上限时放弃，避免上游返回不完整数据时误删。
-func pruneMissingDevices(pulled []aliyun.Device) error {
+// pruneMissingDevices 按账号和 UUID 清理本轮缺失的设备，并解除其告警关联。
+// 清理比例过高时保留现有设备，防止接口返回不完整数据时误删。
+func pruneMissingDevices(ctx context.Context, pulled []aliyun.Device) error {
 	live := make(map[string]map[string]struct{})
 	for _, item := range pulled {
 		if live[item.AccountType] == nil {
@@ -239,7 +219,10 @@ func pruneMissingDevices(pulled []aliyun.Device) error {
 		live[item.AccountType][item.UUID] = struct{}{}
 	}
 	for accountType, uuids := range live {
-		existing, err := dao.ListByAccount("aliyun", accountType)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		existing, err := dao.ListByAccount(ctx, "aliyun", accountType)
 		if err != nil {
 			return err
 		}
@@ -247,24 +230,23 @@ func pruneMissingDevices(pulled []aliyun.Device) error {
 		if len(stale) == 0 {
 			continue
 		}
-		if !staleRemovalWithinLimit(stale, len(existing)) {
+		if !staleWithinLimit(len(stale), len(existing)) {
 			logger.Warnf("skip pruning aliyun devices: account_type=%s stale=%d total=%d reason=too many unmatched devices would be removed", accountType, len(stale), len(existing))
 			continue
 		}
 		ids := make([]uint, 0, len(stale))
-		for _, item := range stale {
-			logger.Infof("aliyun device removed: account_type=%s device_id=%d name=%s ip=%s replacement_id=%d", accountType, item.device.ID, item.device.InstanceName, item.device.PrivateIP, item.replacementID)
-			ids = append(ids, item.device.ID)
+		for _, device := range stale {
+			ids = append(ids, device.ID)
 		}
-		if err := dao.DeleteByIDs(ids); err != nil {
+		if err := dao.DeleteByIDs(ctx, ids); err != nil {
 			return err
+		}
+		for _, device := range stale {
+			logger.Infof("aliyun device removed: account_type=%s device_id=%d name=%s ip=%s", accountType, device.ID, device.InstanceName, device.PrivateIP)
 		}
 	}
 	return nil
 }
-
-// SyncDevices 是 HTTP 层使用的请求对象入口；Sync 保留给定时任务等内部调用。
-func SyncDevices(req *val.SyncDevicesReq) error { return Sync() }
 
 func toDeviceResp(row *model.Device) (*val.DeviceResp, error) {
 	resp := &val.DeviceResp{}

@@ -1,6 +1,7 @@
 package aliyun
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -111,26 +112,28 @@ type FileProtectEvent struct {
 }
 
 type Incident struct {
-	AccountType       string
-	ProviderID        string
-	Title             string
-	Level             string
-	CreateTime        int64
-	UpdateTime        int64
-	Payload           map[string]any
-	Assets            []map[string]any
-	AssetLookupFailed bool
+	AccountType string
+	ProviderID  string
+	Title       string
+	Level       string
+	CreateTime  int64
+	UpdateTime  int64
+	Payload     map[string]any
+	Assets      []map[string]any
 }
 
-func (c *Clients) PullHoneypotEvents(pageSize, maxPages int) ([]HoneypotEvent, error) {
+func (c *Clients) PullHoneypotEvents(ctx context.Context, pageSize, maxPages int) ([]HoneypotEvent, error) {
 	var result []HoneypotEvent
 	for _, account := range c.Accounts {
 		if !isSupportedAccount(account) {
 			continue
 		}
 		for page := 1; maxPages <= 0 || page <= maxPages; page++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			req := (&sas.ListHoneypotAlarmEventsRequest{}).SetCurrentPage(int32(page)).SetPageSize(int32(pageSize)).SetDealed("n")
-			resp, err := account.Client.ListHoneypotAlarmEventsWithOptions(req, &util.RuntimeOptions{})
+			resp, err := account.Client.ListHoneypotAlarmEventsWithOptions(req, (&util.RuntimeOptions{}).SetConnectTimeout(5000).SetReadTimeout(30000))
 			if err != nil {
 				return nil, fmt.Errorf("list honeypot events account=%s page=%d: %w", account.Account.Name, page, err)
 			}
@@ -152,7 +155,7 @@ func (c *Clients) PullHoneypotEvents(pageSize, maxPages int) ([]HoneypotEvent, e
 	return result, nil
 }
 
-func (c *Clients) PullFileProtectEvents(pageSize, maxPages int, start, end int64) ([]FileProtectEvent, error) {
+func (c *Clients) PullFileProtectEvents(ctx context.Context, pageSize, maxPages int, start, end int64) ([]FileProtectEvent, error) {
 	var result []FileProtectEvent
 	for _, account := range c.Accounts {
 		// xops-warning 原实现只从 AQS 账号读取该兼容接口。
@@ -160,6 +163,9 @@ func (c *Clients) PullFileProtectEvents(pageSize, maxPages int, start, end int64
 			continue
 		}
 		for page := 1; maxPages <= 0 || page <= maxPages; page++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			query := map[string]any{"CurrentPage": page, "PageSize": pageSize, "StartTime": start, "EndTime": end}
 			request := &openapi.OpenApiRequest{Query: map[string]*string{}}
 			// AQS documents this legacy operation as a GET with query parameters.
@@ -167,7 +173,7 @@ func (c *Clients) PullFileProtectEvents(pageSize, maxPages int, start, end int64
 				request.Query[key] = stringPtr(fmt.Sprint(value))
 			}
 			params := (&openapi.Params{}).SetAction("ListFileProtectClientEvent").SetVersion("2018-12-03").SetProtocol("HTTPS").SetPathname("/").SetMethod("GET").SetAuthType("AK").SetStyle("RPC").SetReqBodyType("formData").SetBodyType("json")
-			body, err := account.Client.DoRequest(params, request, &util.RuntimeOptions{})
+			body, err := account.Client.DoRequest(params, request, (&util.RuntimeOptions{}).SetConnectTimeout(5000).SetReadTimeout(30000))
 			if err != nil {
 				return nil, fmt.Errorf("list file protect events account=%s page=%d: %w", account.Account.Name, page, err)
 			}
@@ -192,7 +198,7 @@ func (c *Clients) PullFileProtectEvents(pageSize, maxPages int, start, end int64
 	return result, nil
 }
 
-func (c *Clients) PullIncidents(pageSize, maxPages int, start, end int64) ([]Incident, error) {
+func (c *Clients) PullIncidents(ctx context.Context, pageSize, maxPages int, start, end int64) ([]Incident, error) {
 	var result []Incident
 	for _, account := range c.Accounts {
 		if !isSupportedAccount(account) {
@@ -202,8 +208,11 @@ func (c *Clients) PullIncidents(pageSize, maxPages int, start, end int64) ([]Inc
 			continue
 		}
 		for page := 1; maxPages <= 0 || page <= maxPages; page++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			req := (&cloudsiem.ListIncidentsRequest{}).SetRegionId(account.Account.RegionID).SetPageNumber(int32(page)).SetPageSize(int32(pageSize)).SetIncidentStatus(0).SetLang("zh").SetStartTime(start).SetEndTime(end)
-			resp, err := account.SIEM.ListIncidentsWithOptions(req, &dara.RuntimeOptions{})
+			resp, err := account.SIEM.ListIncidentsWithContext(ctx, req, &dara.RuntimeOptions{})
 			if err != nil {
 				return nil, fmt.Errorf("list cloud siem incidents account=%s page=%d: %w", account.Account.Name, page, err)
 			}
@@ -211,14 +220,16 @@ func (c *Clients) PullIncidents(pageSize, maxPages int, start, end int64) ([]Inc
 				break
 			}
 			for _, item := range resp.Body.Incidents {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				if item == nil || strings.Contains(stringValue(item.IncidentName), "自适应") {
 					continue
 				}
 				payload := structToMap(item)
 				providerID := stringValue(item.IncidentUuid)
 				updateTime := int64Value(item.UpdateTime)
-				assets, assetErr := c.pullIncidentAssets(account, providerID, updateTime)
-				assetLookupFailed := assetErr != nil
+				assets, assetErr := c.pullIncidentAssets(ctx, account, providerID, updateTime)
 				if assetErr != nil {
 					// 资产详情只是设备关联的增强信息，不能因为单个事件详情
 					// 没有权限或暂时失败而阻断四类告警的主流程。
@@ -226,7 +237,10 @@ func (c *Clients) PullIncidents(pageSize, maxPages int, start, end int64) ([]Inc
 				} else if len(assets) > 0 {
 					payload["Assets"] = assets
 				}
-				alertDetails, alertErr := c.pullIncidentAlertDetails(account, providerID, updateTime, assets)
+				alertDetails, alertErr := c.pullIncidentAlertDetails(ctx, account, providerID, updateTime, assets)
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				if alertErr != nil {
 					// 事件聚合数据仍然可用，明细接口失败时保留主流程，
 					// 下次事件更新时间变化后会再次尝试拉取明细。
@@ -234,7 +248,7 @@ func (c *Clients) PullIncidents(pageSize, maxPages int, start, end int64) ([]Inc
 				} else if len(alertDetails) > 0 {
 					payload["AlertDetails"] = alertDetails
 				}
-				result = append(result, Incident{AccountType: account.Account.Type, ProviderID: providerID, Title: stringValue(item.IncidentName), Level: stringValue(item.ThreatLevel), CreateTime: int64Value(item.CreateTime), UpdateTime: updateTime, Payload: payload, Assets: assets, AssetLookupFailed: assetLookupFailed})
+				result = append(result, Incident{AccountType: account.Account.Type, ProviderID: providerID, Title: stringValue(item.IncidentName), Level: stringValue(item.ThreatLevel), CreateTime: int64Value(item.CreateTime), UpdateTime: updateTime, Payload: payload, Assets: assets})
 			}
 			if int32Value(resp.Body.TotalCount) <= int32(page*pageSize) {
 				break
@@ -249,7 +263,7 @@ func (c *Clients) PullIncidents(pageSize, maxPages int, start, end int64) ([]Inc
 // aggregation data, while DescribeAlertsWithEvent contains AlertDetail,
 // ExtendContent and EntityList. Cache by the provider update time so an
 // unchanged incident does not cause another detail request every minute.
-func (c *Clients) pullIncidentAlertDetails(account AccountClient, incidentUUID string, updateTime int64, assets []map[string]any) ([]map[string]any, error) {
+func (c *Clients) pullIncidentAlertDetails(ctx context.Context, account AccountClient, incidentUUID string, updateTime int64, assets []map[string]any) ([]map[string]any, error) {
 	if account.SIEMAPI == nil || strings.TrimSpace(incidentUUID) == "" {
 		return nil, nil
 	}
@@ -265,6 +279,9 @@ func (c *Clients) pullIncidentAlertDetails(account AccountClient, incidentUUID s
 	pageSize := 100
 	var result []map[string]any
 	for page := 1; ; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		request := &cloudopenapi.OpenApiRequest{Query: map[string]*string{
 			"IncidentUuid": stringPtr(incidentUUID),
 			"CurrentPage":  stringPtr(strconv.Itoa(page)),
@@ -282,7 +299,7 @@ func (c *Clients) pullIncidentAlertDetails(account AccountClient, incidentUUID s
 			SetStyle("RPC").
 			SetReqBodyType("formData").
 			SetBodyType("json")
-		body, err := account.SIEMAPI.DoRequest(params, request, &dara.RuntimeOptions{})
+		body, err := account.SIEMAPI.DoRequestWithCtx(ctx, params, request, &dara.RuntimeOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("describe cloud siem alert details page=%d: %w", page, err)
 		}
@@ -306,7 +323,7 @@ func (c *Clients) pullIncidentAlertDetails(account AccountClient, incidentUUID s
 		// API. Only use this as a fallback to avoid adding requests for incidents
 		// whose legacy detail is already complete.
 		for _, alertUUID := range incidentAssetAlertUUIDs(assets) {
-			alert, err := c.pullAlertByUUID(account, alertUUID)
+			alert, err := c.pullAlertByUUID(ctx, account, alertUUID)
 			if err != nil {
 				logger.Warnf("pull cloud siem alert by uuid failed: account=%s incident_uuid=%s alert_uuid=%s error=%v", account.Account.Name, incidentUUID, alertUUID, err)
 				continue
@@ -323,7 +340,7 @@ func (c *Clients) pullIncidentAlertDetails(account AccountClient, incidentUUID s
 	return result, nil
 }
 
-func (c *Clients) pullAlertByUUID(account AccountClient, alertUUID string) (map[string]any, error) {
+func (c *Clients) pullAlertByUUID(ctx context.Context, account AccountClient, alertUUID string) (map[string]any, error) {
 	alertUUID = strings.TrimSpace(alertUUID)
 	if account.SIEMAPI == nil || alertUUID == "" {
 		return nil, nil
@@ -344,7 +361,7 @@ func (c *Clients) pullAlertByUUID(account AccountClient, alertUUID string) (map[
 		SetStyle("RPC").
 		SetReqBodyType("formData").
 		SetBodyType("json")
-	body, err := account.SIEMAPI.DoRequest(params, request, &dara.RuntimeOptions{})
+	body, err := account.SIEMAPI.DoRequestWithCtx(ctx, params, request, &dara.RuntimeOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("get cloud siem alert uuid=%s: %w", alertUUID, err)
 	}
@@ -434,12 +451,12 @@ func expandJSONStrings(value any) any {
 // IncidentAssets returns the related assets for an existing incident. It is
 // used to backfill alerts that were stored before Cloud SIEM asset enrichment
 // was added. The same in-process cache is shared with PullIncidents.
-func (c *Clients) IncidentAssets(accountType, incidentUUID string) ([]map[string]any, error) {
+func (c *Clients) IncidentAssets(ctx context.Context, accountType, incidentUUID string) ([]map[string]any, error) {
 	for _, account := range c.Accounts {
 		if !strings.EqualFold(account.Account.Type, accountType) || account.SIEMAPI == nil {
 			continue
 		}
-		return c.pullIncidentAssets(account, incidentUUID, 0)
+		return c.pullIncidentAssets(ctx, account, incidentUUID, 0)
 	}
 	return nil, nil
 }
@@ -448,7 +465,7 @@ func (c *Clients) IncidentAssets(accountType, incidentUUID string) ([]map[string
 // The incident list is queried every minute, so the asset response is cached
 // by incident UUID and provider update time. When the incident changes, the
 // cache entry is refreshed automatically.
-func (c *Clients) pullIncidentAssets(account AccountClient, incidentUUID string, updateTime int64) ([]map[string]any, error) {
+func (c *Clients) pullIncidentAssets(ctx context.Context, account AccountClient, incidentUUID string, updateTime int64) ([]map[string]any, error) {
 	if account.SIEMAPI == nil || strings.TrimSpace(incidentUUID) == "" {
 		return nil, nil
 	}
@@ -464,6 +481,9 @@ func (c *Clients) pullIncidentAssets(account AccountClient, incidentUUID string,
 	pageSize := 100
 	var result []map[string]any
 	for page := 1; ; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		request := &cloudopenapi.OpenApiRequest{Query: map[string]*string{
 			"IncidentUuid": stringPtr(incidentUUID),
 			"CurrentPage":  stringPtr(strconv.Itoa(page)),
@@ -481,7 +501,7 @@ func (c *Clients) pullIncidentAssets(account AccountClient, incidentUUID string,
 			SetStyle("RPC").
 			SetReqBodyType("formData").
 			SetBodyType("json")
-		body, err := account.SIEMAPI.DoRequest(params, request, &dara.RuntimeOptions{})
+		body, err := account.SIEMAPI.DoRequestWithCtx(ctx, params, request, &dara.RuntimeOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("describe cloud siem assets page=%d: %w", page, err)
 		}
@@ -522,17 +542,20 @@ type SuspEvent struct {
 	Payload        map[string]any
 }
 
-func (c *Clients) PullSuspEvents(pageSize, maxPages int, start, end int64) ([]SuspEvent, error) {
+func (c *Clients) PullSuspEvents(ctx context.Context, pageSize, maxPages int, start, end int64) ([]SuspEvent, error) {
 	var result []SuspEvent
 	for _, account := range c.Accounts {
 		if !isSupportedAccount(account) {
 			continue
 		}
 		for page := 1; maxPages <= 0 || page <= maxPages; page++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			// 仅拉取待处理告警。安骑士会继续返回已处理、加白和误报记录，
 			// 但它们不应再次进入本系统的告警、入库或机器人通知流程。
 			req := (&sas.DescribeSuspEventsRequest{}).SetCurrentPage(strconv.Itoa(page)).SetPageSize(strconv.Itoa(pageSize)).SetStatus("1").SetTimeStart(formatTime(start)).SetTimeEnd(formatTime(end)).SetLang("zh")
-			resp, err := account.Client.DescribeSuspEventsWithOptions(req, &util.RuntimeOptions{})
+			resp, err := account.Client.DescribeSuspEventsWithOptions(req, (&util.RuntimeOptions{}).SetConnectTimeout(5000).SetReadTimeout(30000))
 			if err != nil {
 				return nil, fmt.Errorf("describe suspicious events account=%s page=%d: %w", account.Account.Name, page, err)
 			}
@@ -567,15 +590,18 @@ type Device struct {
 	PrivateIP, OSName              string
 }
 
-func (c *Clients) PullDevices(pageSize, maxPages int) ([]Device, error) {
+func (c *Clients) PullDevices(ctx context.Context, pageSize, maxPages int) ([]Device, error) {
 	var result []Device
 	for _, account := range c.Accounts {
 		if !isSupportedAccount(account) {
 			continue
 		}
 		for page := 1; maxPages <= 0 || page <= maxPages; page++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			req := (&sas.DescribeCloudCenterInstancesRequest{}).SetCurrentPage(int32(page)).SetPageSize(int32(pageSize)).SetLang("zh")
-			resp, err := account.Client.DescribeCloudCenterInstancesWithOptions(req, &util.RuntimeOptions{})
+			resp, err := account.Client.DescribeCloudCenterInstancesWithOptions(req, (&util.RuntimeOptions{}).SetConnectTimeout(5000).SetReadTimeout(30000))
 			if err != nil {
 				return nil, fmt.Errorf("describe devices account=%s page=%d: %w", account.Account.Name, page, err)
 			}
@@ -737,11 +763,7 @@ func cloneMaps(values []map[string]any) []map[string]any {
 		if value == nil {
 			continue
 		}
-		clone := make(map[string]any, len(value))
-		for key, item := range value {
-			clone[key] = item
-		}
-		result = append(result, clone)
+		result = append(result, json.Clone(value).(map[string]any))
 	}
 	return result
 }

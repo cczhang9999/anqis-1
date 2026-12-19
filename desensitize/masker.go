@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"xops-aegis-guard/config"
+	jsonutil "xops-aegis-guard/util/json"
 )
 
 type Masker struct {
@@ -96,7 +97,7 @@ func (m *Masker) Apply(v any) any {
 	if m == nil {
 		m = NewMasker(nil)
 	}
-	return m.maskAny("", v)
+	return m.maskAny("", jsonutil.Clone(v))
 }
 
 func (m *Masker) maskAny(key string, v any) any {

@@ -1,7 +1,10 @@
 package task
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -15,7 +18,7 @@ import (
 const (
 	alertSchedule  = "0 * * * * *"   // 每分钟第 0 秒
 	deviceSchedule = "0 */5 * * * *" // 每 5 分钟第 0 秒
-	tgSchedule     = "0 */5 * * * *" // 超过 30 分钟未确认的告警提醒到部门 TG 群，每 5 分钟扫描
+	tgSchedule     = "0 */5 * * * *"
 )
 
 // StartJob starts all in-process scheduled jobs, matching the
@@ -39,42 +42,51 @@ func StartJob() *cron.Cron {
 	return scheduler
 }
 
+var syncing atomic.Bool
+
 func collectAlerts() {
-	logger.Info("alert task start")
-	if err := alertservice.CollectNow(); err != nil {
+	if err := alertservice.CollectNow(); errors.Is(err, redisstore.ErrLockHeld) {
+		logger.Info("alert task skipped: previous round still running")
+	} else if err != nil {
 		logger.Errorf("collect aliyun alerts failed: %v", err)
 	}
-	logger.Info("alert task end")
 }
 
 func syncDevices() {
-	logger.Info("device sync task start")
-	if err := RunDeviceSync(); err != nil {
+	if err := RunDeviceSync(); errors.Is(err, redisstore.ErrLockHeld) {
+		logger.Info("device sync task skipped: previous round still running")
+	} else if err != nil {
 		logger.Errorf("device sync task failed: %v", err)
 	}
-	logger.Info("device sync task end")
 }
 
-// RunDeviceSync executes one complete device synchronization cycle. It is
-// shared by the startup path and the periodic task so both paths use the same
-// Redis lock and alert rebinding behavior.
+// RunDeviceSync shares the same lease across HTTP and scheduled runs.
 func RunDeviceSync() error {
-	store := redisstore.New()
-	release, err := store.AcquireNamedLock("device-sync", 10*time.Second)
-	if err != nil {
-		return fmt.Errorf("acquire device sync lock: %w", err)
+	if !syncing.CompareAndSwap(false, true) {
+		return redisstore.ErrLockHeld
 	}
-	defer release()
-	if err := alertservice.SyncDevices(); err != nil {
-		return fmt.Errorf("sync aliyun devices: %w", err)
-	}
-	if err := alertservice.RebindUnassociated(); err != nil {
-		return fmt.Errorf("rebind unassociated alerts: %w", err)
-	}
-	if err := alertservice.RefreshSparseMessages(); err != nil {
-		return fmt.Errorf("refresh sparse alert messages: %w", err)
-	}
-	return nil
+	defer syncing.Store(false)
+	return redisstore.New().WithRenewingLock(context.Background(), "device-sync", 4*time.Minute, func(ctx context.Context) error {
+		started := time.Now()
+		logger.Info("device sync task start")
+		defer func() {
+			elapsed := time.Since(started)
+			logger.Infof("device sync task end: duration=%s", elapsed)
+			if elapsed > 30*time.Second {
+				logger.Warnf("device sync task slow: duration=%s", elapsed)
+			}
+		}()
+		if err := alertservice.SyncDevices(ctx); err != nil {
+			return fmt.Errorf("sync aliyun devices: %w", err)
+		}
+		if err := alertservice.RebindUnassociated(ctx); err != nil {
+			return fmt.Errorf("rebind unassociated alerts: %w", err)
+		}
+		if err := alertservice.RefreshSparseMessages(ctx); err != nil {
+			return fmt.Errorf("refresh sparse alert messages: %w", err)
+		}
+		return nil
+	})
 }
 
 func processAssignmentNotices() {

@@ -34,6 +34,7 @@ type Cacher interface {
 	// CompareAndDelete deletes key only when its JSON-encoded value equals
 	// value. It is used for distributed-lock release.
 	CompareAndDelete(key string, value interface{}) (bool, error)
+	CompareAndExpire(key string, value interface{}, expiration time.Duration) (bool, error)
 	Close() error
 }
 
@@ -81,6 +82,13 @@ func CompareAndDelete(key string, value interface{}) (bool, error) {
 		return false, err
 	}
 	return Default.CompareAndDelete(key, value)
+}
+
+func CompareAndExpire(key string, value interface{}, expiration time.Duration) (bool, error) {
+	if err := available(); err != nil {
+		return false, err
+	}
+	return Default.CompareAndExpire(key, value, expiration)
 }
 
 func Close() error {

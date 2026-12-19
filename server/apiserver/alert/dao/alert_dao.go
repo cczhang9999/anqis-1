@@ -1,12 +1,16 @@
 package dao
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
 
 	"xops-aegis-guard/pkg/db"
 	"xops-aegis-guard/server/apiserver/alert/model"
+	"xops-aegis-guard/server/apiserver/alert/tools"
+	devicemodel "xops-aegis-guard/server/apiserver/device/model"
+	jsonutil "xops-aegis-guard/util/json"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -17,6 +21,8 @@ type UpsertResult struct {
 	NewOccurrence       bool
 	ContentChanged      bool
 	ProviderTimeChanged bool
+	PreviousPayload     string
+	FirstProviderTime   *time.Time
 }
 
 // ListOptions 是安全告警列表的内部查询参数。设备可见范围已由 service
@@ -43,13 +49,22 @@ func (result UpsertResult) Changed() bool {
 	return result.NewAlert || result.NewOccurrence || result.ContentChanged
 }
 
-func Upsert(alert *model.SecurityAlert, eventKey []byte) (UpsertResult, error) {
+func Upsert(ctx context.Context, alert *model.SecurityAlert, eventKey []byte) (UpsertResult, error) {
 	if len(eventKey) != 32 {
 		return UpsertResult{}, fmt.Errorf("invalid alert occurrence event key length: %d", len(eventKey))
 	}
 	var result UpsertResult
-	orm := db.GetOrm()
+	orm := db.GetOrm().WithContext(ctx)
 	err := orm.Transaction(func(tx *gorm.DB) error {
+		if alert.DeviceID != 0 {
+			active, err := lockActiveDevice(tx, alert.DeviceID)
+			if err != nil {
+				return err
+			}
+			if !active {
+				alert.DeviceID = 0
+			}
+		}
 		var existing model.SecurityAlert
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("source = ? AND product_type = ? AND alert_type = ? AND fingerprint = ?", alert.Source, alert.ProductType, alert.AlertType, alert.Fingerprint).First(&existing).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -85,6 +100,8 @@ func Upsert(alert *model.SecurityAlert, eventKey []byte) (UpsertResult, error) {
 			}
 		}
 		alert.ID = existing.ID
+		result.PreviousPayload = existing.LastPayload
+		result.FirstProviderTime = existing.FirstProviderTime
 		inheritIncidentDeviceID(alert, &existing)
 		inserted, err := insertOccurrence(tx, existing.ID, eventKey, alert.LastProviderTime)
 		if err != nil {
@@ -110,10 +127,16 @@ func Upsert(alert *model.SecurityAlert, eventKey []byte) (UpsertResult, error) {
 
 		// Delayed provider events still belong in the occurrence history, but must
 		// not replace the latest alert snapshot shown by the API.
-		latestSnapshot := existing.LastProviderTime == nil
+		previousTime := existing.LastProviderTime
+		if alert.AlertType == "custom_incident" {
+			var payload map[string]any
+			_ = jsonutil.Unmarshal([]byte(existing.LastPayload), &payload)
+			previousTime = tools.IncidentLatestTime(payload, existing.FirstProviderTime)
+		}
+		latestSnapshot := previousTime == nil
 		if alert.LastProviderTime != nil {
-			latestSnapshot = existing.LastProviderTime == nil || !alert.LastProviderTime.Before(*existing.LastProviderTime)
-			result.ProviderTimeChanged = existing.LastProviderTime == nil || alert.LastProviderTime.After(*existing.LastProviderTime)
+			latestSnapshot = previousTime == nil || !alert.LastProviderTime.Before(*previousTime)
+			result.ProviderTimeChanged = previousTime == nil || alert.LastProviderTime.After(*previousTime)
 		}
 		if latestSnapshot {
 			result.ContentChanged = alert.ContentHash != "" && alert.ContentHash != existing.ContentHash
@@ -131,7 +154,7 @@ func Upsert(alert *model.SecurityAlert, eventKey []byte) (UpsertResult, error) {
 			if existing.FirstProviderTime == nil && alert.FirstProviderTime != nil {
 				updates["first_provider_time"] = alert.FirstProviderTime
 			}
-			if alert.LastProviderTime != nil && (existing.LastProviderTime == nil || alert.LastProviderTime.After(*existing.LastProviderTime)) {
+			if alert.LastProviderTime != nil {
 				updates["last_provider_time"] = alert.LastProviderTime
 			}
 		}
@@ -302,10 +325,24 @@ func ListUnassociated(limit int) ([]model.SecurityAlert, error) {
 	return rows, err
 }
 
-func BindDevice(id, deviceID uint) error {
-	return db.GetOrm().Model(&model.SecurityAlert{}).Where("id = ? AND device_id = ?", id, 0).Updates(map[string]interface{}{
-		"device_id": deviceID,
-	}).Error
+func BindDevice(ctx context.Context, id, deviceID uint) error {
+	return db.GetOrm().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		active, err := lockActiveDevice(tx, deviceID)
+		if err != nil || !active {
+			return err
+		}
+		return tx.Model(&model.SecurityAlert{}).Where("id = ? AND device_id = ?", id, 0).
+			Update("device_id", deviceID).Error
+	})
+}
+
+func lockActiveDevice(tx *gorm.DB, id uint) (bool, error) {
+	var device devicemodel.Device
+	err := tx.Clauses(clause.Locking{Strength: "SHARE"}).Select("id").Take(&device, id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // ListSparseMessages returns alert snapshots that may need their stored payload
@@ -349,16 +386,26 @@ func ListSparseMessages(limit int) ([]model.SecurityAlert, error) {
 	return rows, err
 }
 
-func UpdateSnapshot(id, deviceID uint, payload, message, contentHash string) error {
-	updates := map[string]interface{}{
-		"last_payload": payload,
-		"last_message": message,
-		"content_hash": contentHash,
-	}
-	if deviceID != 0 {
-		updates["device_id"] = deviceID
-	}
-	return db.GetOrm().Model(&model.SecurityAlert{}).Where("id = ?", id).Updates(updates).Error
+func UpdateSnapshot(ctx context.Context, old *model.SecurityAlert, deviceID uint, payload, message, contentHash string) error {
+	return db.GetOrm().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		updates := map[string]interface{}{
+			"last_payload": payload,
+			"last_message": message,
+			"content_hash": contentHash,
+		}
+		if old.DeviceID == 0 && deviceID != 0 {
+			active, err := lockActiveDevice(tx, deviceID)
+			if err != nil {
+				return err
+			}
+			if active {
+				updates["device_id"] = deviceID
+			}
+		}
+		return tx.Model(&model.SecurityAlert{}).
+			Where("id = ? AND device_id = ? AND BINARY last_payload = ? AND BINARY last_message = ?", old.ID, old.DeviceID, old.LastPayload, old.LastMessage).
+			Updates(updates).Error
+	})
 }
 
 func LatestProviderTime(productType string) (*time.Time, error) {
@@ -376,6 +423,15 @@ func LatestProviderTime(productType string) (*time.Time, error) {
 
 func Save(row *model.SecurityAlert) error {
 	return db.GetOrm().Transaction(func(tx *gorm.DB) error {
+		if row.DeviceID != 0 {
+			active, err := lockActiveDevice(tx, row.DeviceID)
+			if err != nil {
+				return err
+			}
+			if !active {
+				return errors.New("告警关联的主机已删除或不存在")
+			}
+		}
 		if row.ID != 0 {
 			var existing model.SecurityAlert
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&existing, row.ID).Error; err != nil {

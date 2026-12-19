@@ -2,32 +2,69 @@ package dao
 
 import (
 	"errors"
+	"time"
 
+	"xops-aegis-guard/logger"
 	"xops-aegis-guard/pkg/cache"
+	"xops-aegis-guard/pkg/db"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
-const fallbackRobotKey = "xops-aegis-guard:department-fallback-robot"
+const fallbackRobotKey = "xops-aegis-guard:department-fallback-robot:mysql"
+const fallbackConfigID = 1
 
-type fallbackRobotConfig struct {
-	RobotID int `json:"robot_id"`
+var ErrFallbackUnconfigured = errors.New("请在部门告警群配置中设置未分组告警默认群")
+
+type FallbackRobotConfig struct {
+	ID      uint `gorm:"primaryKey;autoIncrement:false" json:"-"`
+	RobotID int  `gorm:"not null" json:"robot_id"`
 }
 
-// GetFallbackRobotID 获取未分组告警使用的默认机器人 ID。
-// 未配置时返回 0，表示不发送兜底告警。
+func (FallbackRobotConfig) TableName() string { return "department_fallback_config" }
+
 func GetFallbackRobotID() (int, error) {
-	var config fallbackRobotConfig
-	if err := cache.Get(fallbackRobotKey, &config); cache.IsMissing(err) || cache.IsUnavailable(err) {
-		return 0, nil
-	} else if err != nil {
+	var config FallbackRobotConfig
+	if err := cache.Get(fallbackRobotKey, &config); err == nil && config.RobotID > 0 {
+		return config.RobotID, nil
+	}
+	return loadFallbackRobotID()
+}
+
+// CheckFallbackRobotConfigured reads MySQL directly during startup.
+func CheckFallbackRobotConfigured() error {
+	_, err := loadFallbackRobotID()
+	return err
+}
+
+func loadFallbackRobotID() (int, error) {
+	var config FallbackRobotConfig
+	err := db.GetOrm().Take(&config, fallbackConfigID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && config.RobotID <= 0) {
+		return 0, ErrFallbackUnconfigured
+	}
+	if err != nil {
 		return 0, err
+	}
+	// Populate only an empty cache entry so a slow reader cannot overwrite a
+	// value published by a more recent save.
+	if _, err := cache.SetNX(fallbackRobotKey, config, time.Minute); err != nil {
+		logger.Warnf("cache fallback robot config failed: %v", err)
 	}
 	return config.RobotID, nil
 }
 
-// SaveFallbackRobotID 保存未分组告警的默认机器人 ID。
 func SaveFallbackRobotID(robotID int) error {
-	if cache.Default == nil {
-		return errors.New("redis is unavailable")
+	config := FallbackRobotConfig{ID: fallbackConfigID, RobotID: robotID}
+	if err := db.GetOrm().Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"robot_id"}),
+	}).Create(&config).Error; err != nil {
+		return err
 	}
-	return cache.Set(fallbackRobotKey, fallbackRobotConfig{RobotID: robotID}, 0)
+	if _, err := cache.Del(fallbackRobotKey); err != nil {
+		logger.Warnf("invalidate fallback robot cache failed: %v", err)
+	}
+	return nil
 }

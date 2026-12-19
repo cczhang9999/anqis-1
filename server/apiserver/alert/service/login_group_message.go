@@ -36,10 +36,11 @@ func loginGroupMessage(row *alertmodel.SecurityAlert, device *devicemodel.Device
 	}
 	legacy := loginSnapshotFields(row.LastMessage)
 	message := buildLoginAlertMessage(loginAlertInfo{
-		title:      row.Title,
-		severity:   coreSeverityText(row.Severity),
-		providerID: row.ProviderAlertID,
-		alertTime:  firstNonEmptyMessage(timeText(row.LastProviderTime), timeText(row.FirstProviderTime)),
+		title:        row.Title,
+		severity:     coreSeverityText(row.Severity),
+		providerID:   row.ProviderAlertID,
+		alertTime:    firstNonEmptyMessage(timeText(row.LastProviderTime), timeText(row.FirstProviderTime)),
+		useAlertTime: row.AlertType == "custom_incident",
 	}, payload, legacy, device)
 	if confirmedAt == nil {
 		return message
@@ -52,12 +53,13 @@ func loginGroupMessage(row *alertmodel.SecurityAlert, device *devicemodel.Device
 }
 
 type loginAlertInfo struct {
-	title      string
-	severity   string
-	providerID string
-	alertTime  string
-	assetName  string
-	privateIP  string
+	title        string
+	severity     string
+	providerID   string
+	alertTime    string
+	useAlertTime bool
+	assetName    string
+	privateIP    string
 }
 
 func buildLoginAlertMessage(info loginAlertInfo, payload, legacy map[string]any, device *devicemodel.Device) string {
@@ -66,13 +68,21 @@ func buildLoginAlertMessage(info loginAlertInfo, payload, legacy map[string]any,
 	}
 	assetName := firstNonEmptyMessage(info.assetName, value("InstanceName", "instance_name", "HostName", "host_name", "AssetName", "资产名称", "实例名称", "资产"))
 	privateIP := firstNonEmptyMessage(info.privateIP, value("IntranetIp", "PrivateIP", "private_ip", "host_ip", "私网 IP", "内网IP", "ip"))
+	if info.useAlertTime {
+		host := hostIdentity(payload)
+		assetName = host.instanceName
+		privateIP = host.privateIP
+	}
 	if device != nil {
 		assetName = firstNonEmptyMessage(assetName, device.InstanceName)
 		privateIP = firstNonEmptyMessage(privateIP, device.PrivateIP)
 	}
+	alertTime := info.alertTime
+	if !info.useAlertTime {
+		alertTime = firstNonEmptyMessage(value("LatestTimeStamp", "LastTimeStamp", "LastTimestamp", "LatestTime", "LastTime", "OccurrenceTime", "OccurrenceTimeStamp", "AlertTime", "alert_time", "UpdateTime", "FirstTime", "CreateTime", "告警时间", "首次发生时间"), alertTime)
+	}
 	return strings.Join([]string{
-		loginMessageField("告警时间", loginTime(firstNonEmptyMessage(
-			value("LatestTimeStamp", "LastTimeStamp", "LastTimestamp", "LatestTime", "LastTime", "OccurrenceTime", "OccurrenceTimeStamp", "AlertTime", "alert_time", "UpdateTime", "FirstTime", "CreateTime", "告警时间", "首次发生时间"), info.alertTime))),
+		loginMessageField("告警时间", loginTime(alertTime)),
 		loginMessageField("日志时间", loginTime(value("LogTimeStamp", "log_timestamp", "LogTime", "log_time", "日志时间戳", "日志时间", "登录时间"))),
 		loginMessageField("告警名", info.title),
 		loginMessageField("事件 ID", firstNonEmptyMessage(value("SecurityEventIds", "SecurityEventID", "EventID", "event_id", "事件 ID", "事件ID"), info.providerID)),
@@ -159,7 +169,7 @@ func siemLoginPayload(payload map[string]any, title string) map[string]any {
 	mergeMap(fields, selected)
 	for _, asset := range mapSlice(payload["Assets"]) {
 		name := incidentAssetName(asset)
-		ip := incidentDisplayValue(asset, "IntranetIp", "PrivateIP", "private_ip", "host_ip")
+		ip := incidentHostIP(asset)
 		if name == "" && ip == "" {
 			continue
 		}

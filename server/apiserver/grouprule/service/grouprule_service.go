@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -228,8 +229,8 @@ func Execute(req *val.ExecuteRuleReq) (*val.ExecuteResp, error) {
 }
 
 // AssignUnassigned 在设备同步后为尚未分配的主机应用规则。
-func AssignUnassigned() error {
-	devices, err := devicedao.ListUnassigned()
+func AssignUnassigned(ctx context.Context) error {
+	devices, err := devicedao.ListUnassigned(ctx)
 	if err != nil || len(devices) == 0 {
 		return err
 	}
@@ -238,7 +239,7 @@ func AssignUnassigned() error {
 		return err
 	}
 	total, plan, _ := planDevices(rules, devices)
-	assigned, _, err := applyPlan(plan, nil)
+	assigned, _, err := applyPlan(ctx, plan, nil)
 	if err != nil {
 		return err
 	}
@@ -251,7 +252,7 @@ func executePlan() (int64, int64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	assigned, cleared, err := applyPlan(plan, stale)
+	assigned, cleared, err := applyPlan(context.Background(), plan, stale)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -259,7 +260,7 @@ func executePlan() (int64, int64, error) {
 	return assigned, cleared, nil
 }
 
-func applyPlan(plan []plannedAssignment, stale []devicemodel.Device) (int64, int64, error) {
+func applyPlan(ctx context.Context, plan []plannedAssignment, stale []devicemodel.Device) (int64, int64, error) {
 	assignments := make([]devicedao.RuleAssignment, 0, len(plan))
 	for _, item := range plan {
 		assignments = append(assignments, devicedao.RuleAssignment{
@@ -271,7 +272,7 @@ func applyPlan(plan []plannedAssignment, stale []devicemodel.Device) (int64, int
 			RuleName:     item.rule.Name,
 		})
 	}
-	return devicedao.ApplyRuleAssignments(assignments, stale, time.Now())
+	return devicedao.ApplyRuleAssignments(ctx, assignments, stale, time.Now())
 }
 
 type compiledRule struct {
@@ -418,4 +419,18 @@ func enabledOrDefault(enabled *bool, fallback bool) bool {
 		return fallback
 	}
 	return *enabled
+}
+
+// MatchHost returns the first enabled grouping rule for an unassociated alert.
+func MatchHost(hostname, privateIP string) (*rulemodel.GroupRule, error) {
+	rules, err := compileRules()
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range rules {
+		if item.rule.Enabled && tools.MatchDevice(item.conditions, hostname, privateIP) {
+			return &item.rule, nil
+		}
+	}
+	return nil, nil
 }

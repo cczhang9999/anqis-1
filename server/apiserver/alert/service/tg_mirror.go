@@ -110,14 +110,23 @@ func (s *Service) remindDepartment(dept departmentmodel.Department, now time.Tim
 // tgMirrorTarget 判断告警是否属于目标部门，返回用于生成消息的告警副本和主机。
 // Cloud SIEM 事件跨部门时，只取目标部门主机对应的那一部分内容。
 func (s *Service) tgMirrorTarget(row *alertmodel.SecurityAlert, departmentID uint) (*alertmodel.SecurityAlert, *devicemodel.Device, bool) {
-	if routes := s.incidentRoutes(row); len(routes) > 1 {
-		for _, route := range routes {
-			if route.departmentID == departmentID {
-				return s.incidentRouteRow(row, route), route.device, true
+	if row.AlertType == "custom_incident" && strings.TrimSpace(row.LastPayload) != "" {
+		payload := make(map[string]any)
+		if jsonutil.Unmarshal([]byte(row.LastPayload), &payload) == nil {
+			routes := buildIncidentRoutes(payload, func(keys incidentDeviceValues) alertDestination {
+				return destinationForHost(keys, resolveIncidentDevice(row.ProductType, keys))
+			})
+			for _, route := range routes {
+				if route.departmentID == departmentID {
+					return s.incidentRouteRow(row, route), route.device, true
+				}
+			}
+			if len(routes) > 0 {
+				return nil, nil, false
 			}
 		}
-		return nil, nil, false
 	}
+
 	device := tgMirrorDevice(row)
 	if device == nil || device.DepartmentID != departmentID {
 		return nil, nil, false
@@ -139,7 +148,7 @@ func tgMirrorDevice(row *alertmodel.SecurityAlert) *devicemodel.Device {
 	if err := jsonutil.Unmarshal([]byte(row.LastPayload), &payload); err != nil {
 		return nil
 	}
-	return findIncidentDevice(incidentFromRow(row, payload), payload)
+	return resolveIncidentDevice(row.ProductType, hostIdentity(payload))
 }
 
 func tgKnownFromDevice(device *devicemodel.Device) tgKnownValues {

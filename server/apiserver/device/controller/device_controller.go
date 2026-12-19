@@ -2,6 +2,7 @@ package controller
 
 import (
 	"strconv"
+	"xops-aegis-guard/server/task"
 
 	"xops-aegis-guard/pkg/middleware"
 	"xops-aegis-guard/pkg/mistake"
@@ -118,9 +119,7 @@ func BatchAssignDeviceDepartment(ctx *gin.Context) {
 }
 
 func SyncDevices(ctx *gin.Context) {
-	req := &val.SyncDevicesReq{}
-	req.AuthUser, _ = middleware.GetUserFromContext(ctx)
-	err := service.SyncDevices(req)
+	err := task.RunDeviceSync()
 	httper.HandleResponse(ctx, err, map[string]interface{}{"status": "synced"})
 }
 

@@ -31,21 +31,9 @@ func providerEventIdentity(alertType, providerID string, providerTime *time.Time
 }
 
 func incidentAlertIDs(payload map[string]any) []string {
-	items, ok := payload["AlertDetails"].([]any)
-	if !ok {
-		if typed, typedOK := payload["AlertDetails"].([]map[string]any); typedOK {
-			items = make([]any, 0, len(typed))
-			for _, item := range typed {
-				items = append(items, item)
-			}
-		}
-	}
+	items := incidentDetails(payload)
 	seen := make(map[string]struct{}, len(items))
-	for _, item := range items {
-		row, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
+	for _, row := range items {
 		id := firstString(row, "AlertUuid", "LogUuid", "AlertUUID", "LogUUID")
 		if id != "" {
 			seen[id] = struct{}{}

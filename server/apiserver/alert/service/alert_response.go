@@ -26,6 +26,18 @@ func sanitizeAlertRows(rows []alertmodel.SecurityAlert) []alertmodel.SecurityAle
 
 func sanitizeAlertRow(row *alertmodel.SecurityAlert) {
 	maskAlertContent(row)
+	if row == nil || row.AlertType != "custom_incident" {
+		return
+	}
+	row.LastProviderTime = alerttools.IncidentLatestTime(jsonObject(row.LastPayload), row.FirstProviderTime)
+	lines := strings.Split(row.LastMessage, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(strings.Trim(line, "*")), "⏱ 告警时间：") {
+			lines[i] = "⏱ 告警时间：" + timeText(row.LastProviderTime)
+			break
+		}
+	}
+	row.LastMessage = strings.Join(lines, "\n")
 }
 
 // maskAlertContent covers manual API writes as well as snapshots read before
@@ -63,21 +75,33 @@ func maskAlertContent(row *alertmodel.SecurityAlert) {
 func sanitizeHTMLFields(value any) any {
 	switch item := value.(type) {
 	case []any:
-		for i := range item {
-			item[i] = sanitizeHTMLFields(item[i])
+		if item == nil {
+			return item
 		}
-		return item
+		result := make([]any, len(item))
+		for i, child := range item {
+			result[i] = sanitizeHTMLFields(child)
+		}
+		return result
 	case []map[string]any:
-		for i := range item {
-			item[i] = sanitizeHTMLFields(item[i]).(map[string]any)
+		if item == nil {
+			return item
 		}
-		return item
+		result := make([]map[string]any, len(item))
+		for i, child := range item {
+			result[i] = sanitizeHTMLFields(child).(map[string]any)
+		}
+		return result
 	case string:
 		if looksLikeHTML(item) {
 			return htmlToPlainText(item)
 		}
 		return item
 	case map[string]any:
+		if item == nil {
+			return item
+		}
+		result := make(map[string]any, len(item))
 		isHTML := false
 		for key, child := range item {
 			if strings.EqualFold(key, "type") && strings.EqualFold(strings.TrimSpace(stringValue(child)), "html") {
@@ -88,23 +112,23 @@ func sanitizeHTMLFields(value any) any {
 		for key, child := range item {
 			if isHTML && (strings.EqualFold(key, "value") || strings.EqualFold(key, "valueDisplay")) {
 				if text, ok := child.(string); ok {
-					item[key] = htmlToPlainText(text)
+					result[key] = htmlToPlainText(text)
 					continue
 				}
 			}
 			if strings.EqualFold(key, "value") || strings.EqualFold(key, "valueDisplay") || strings.EqualFold(key, "markMisRules") {
 				if text, ok := child.(string); ok {
 					if looksLikeHTML(text) {
-						item[key] = htmlToPlainText(text)
+						result[key] = htmlToPlainText(text)
 					} else {
-						item[key] = normalizeAlertText(text)
+						result[key] = normalizeAlertText(text)
 					}
 					continue
 				}
 			}
-			item[key] = sanitizeHTMLFields(child)
+			result[key] = sanitizeHTMLFields(child)
 		}
-		return item
+		return result
 	default:
 		return value
 	}

@@ -93,6 +93,20 @@ func (c *Cache) CompareAndDelete(key string, value interface{}) (bool, error) {
 	return deleted == 1, nil
 }
 
+const renewScript = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("pexpire", KEYS[1], ARGV[2]) else return 0 end`
+
+func (c *Cache) CompareAndExpire(key string, value interface{}, expiration time.Duration) (bool, error) {
+	if c.unavailable() {
+		return false, cache.ErrUnavailable
+	}
+	data, err := jsonutil.Marshal(value)
+	if err != nil {
+		return false, err
+	}
+	renewed, err := c.cli.Eval(context.Background(), renewScript, []string{key}, data, expiration.Milliseconds()).Int64()
+	return renewed == 1, err
+}
+
 func (c *Cache) Close() error {
 	if c.unavailable() {
 		return nil

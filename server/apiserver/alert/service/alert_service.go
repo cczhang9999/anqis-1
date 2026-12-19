@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"xops-aegis-guard/desensitize"
 	"xops-aegis-guard/logger"
@@ -43,10 +44,10 @@ const (
 	alertPageSize                = 100
 	alertMaxPages                = 0 // 0 means follow the provider total count without truncation.
 	repeatedNotificationInterval = 30 * time.Minute
-	incidentAssetRetryLimit      = 5
 )
 
 var instance *Service
+var collecting atomic.Bool
 
 func Init(clients *aliyun.Clients, masker *desensitize.Masker, notifiers ...*robotapi.Notifier) {
 	var notifier *robotapi.Notifier
@@ -64,35 +65,43 @@ func CollectNow() error {
 	if instance == nil {
 		return errors.New("alert service is not initialized")
 	}
-	// The lock only prevents overlapping collectors; the short TTL also
-	// allows a crashed process to recover quickly.
-	release, err := instance.cursor.AcquireLock(10 * time.Second)
-	if err != nil {
-		return err
+	if !collecting.CompareAndSwap(false, true) {
+		return redisstore.ErrLockHeld
 	}
-	defer release()
-	return instance.collectAll()
+	defer collecting.Store(false)
+	return instance.cursor.WithRenewingLock(context.Background(), "alert", 2*time.Minute, func(ctx context.Context) error {
+		started := time.Now()
+		logger.Info("alert task start")
+		defer func() {
+			elapsed := time.Since(started)
+			logger.Infof("alert task end: duration=%s", elapsed)
+			if elapsed > 30*time.Second {
+				logger.Warnf("alert task slow: duration=%s", elapsed)
+			}
+		}()
+		return instance.collectAll(ctx)
+	})
 }
 
 // Collect 是 HTTP 层使用的请求对象入口；CollectNow 保留给任务调度和内部调用。
 func Collect(req *alertval.CollectAlertsReq) error { return CollectNow() }
 
-func SyncDevices() error {
-	return deviceservice.Sync()
+func SyncDevices(ctx context.Context) error {
+	return deviceservice.Sync(ctx)
 }
 
-func RebindUnassociated() error {
+func RebindUnassociated(ctx context.Context) error {
 	if instance == nil {
 		return errors.New("alert service is not initialized")
 	}
-	return instance.rebindUnassociatedAlerts()
+	return instance.rebindUnassociatedAlerts(ctx)
 }
 
-func RefreshSparseMessages() error {
+func RefreshSparseMessages(ctx context.Context) error {
 	if instance == nil {
 		return errors.New("alert service is not initialized")
 	}
-	return instance.refreshSparseMessages()
+	return instance.refreshSparseMessages(ctx)
 }
 
 func IsNotFound(err error) bool { return alertdao.IsNotFound(err) }
@@ -405,25 +414,29 @@ func ConfirmBatch(req *alertval.ConfirmAlertsReq) ([]alertval.AlertDetailResp, e
 	return results, nil
 }
 
-func (s *Service) rebindUnassociatedAlerts() error {
+func (s *Service) rebindUnassociatedAlerts(ctx context.Context) error {
 	rows, err := alertdao.ListUnassociated(10000)
 	if err != nil {
 		return err
 	}
 	bound := 0
 	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		payload := make(map[string]any)
 		if err := jsonutil.Unmarshal([]byte(row.LastPayload), &payload); err != nil {
 			continue
 		}
 		payload = expandMergeFieldList(payload)
-		device, _ := devicedao.Find(row.ProductType,
-			findValue(payload, "uuid", "Uuid", "UUID", "aliyun_uuid", "AliyunUUID"),
-			findValue(payload, "instanceId", "InstanceId", "instance_id", "InstanceID"),
-			findValue(payload, "instanceName", "InstanceName", "instance_name"),
-			findValue(payload, "intranetIp", "IntranetIp", "private_ip", "PrivateIP", "dest_ip", "DestIp"))
+		var device *devicemodel.Device
+		if row.AlertType == "custom_incident" {
+			device = findIncidentDevice(incidentFromRow(&row, payload), payload)
+		} else {
+			device = resolveIncidentDevice(row.ProductType, hostIdentity(payload))
+		}
 		if device == nil && row.AlertType == "custom_incident" && row.ProviderAlertID != "" {
-			assets, assetErr := s.clients.IncidentAssets(row.ProductType, row.ProviderAlertID)
+			assets, assetErr := s.clients.IncidentAssets(ctx, row.ProductType, row.ProviderAlertID)
 			if assetErr != nil {
 				logger.Warnf("backfill cloud siem incident assets failed: alert_id=%d incident_uuid=%s error=%v", row.ID, row.ProviderAlertID, assetErr)
 			} else {
@@ -437,7 +450,7 @@ func (s *Service) rebindUnassociatedAlerts() error {
 		if device == nil {
 			continue
 		}
-		if err := alertdao.BindDevice(row.ID, device.ID); err != nil {
+		if err := alertdao.BindDevice(ctx, row.ID, device.ID); err != nil {
 			return err
 		}
 		bound++
@@ -448,13 +461,16 @@ func (s *Service) rebindUnassociatedAlerts() error {
 	return nil
 }
 
-func (s *Service) refreshSparseMessages() error {
+func (s *Service) refreshSparseMessages(ctx context.Context) error {
 	rows, err := alertdao.ListSparseMessages(10000)
 	if err != nil {
 		return err
 	}
 	refreshed := 0
 	for i := range rows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		row := &rows[i]
 		payload := make(map[string]any)
 		if err := jsonutil.Unmarshal([]byte(row.LastPayload), &payload); err != nil {
@@ -494,11 +510,7 @@ func (s *Service) refreshSparseMessages() error {
 		case "honeypot":
 			payload = expandMergeFieldList(payload)
 			if device == nil {
-				device, _ = devicedao.Find(row.ProductType,
-					findValue(payload, "uuid", "Uuid", "UUID", "aliyun_uuid", "AliyunUUID"),
-					findValue(payload, "instanceId", "InstanceId", "instance_id", "InstanceID"),
-					findValue(payload, "instanceName", "InstanceName", "instance_name"),
-					findValue(payload, "dest_ip", "DestIp", "intranetIp", "IntranetIp", "private_ip", "PrivateIP"))
+				device = resolveIncidentDevice(row.ProductType, hostIdentity(payload))
 			}
 			instanceName := findValue(payload, "instanceName", "InstanceName", "instance_name")
 			instanceID := findValue(payload, "instanceId", "InstanceId", "instance_id", "InstanceID")
@@ -511,19 +523,7 @@ func (s *Service) refreshSparseMessages() error {
 			providerTime := timeText(row.LastProviderTime)
 			message = buildHoneypotAlertMessage(row.ProductType, row.Title, row.Severity, instanceName, instanceID, privateIP, "", providerTime, providerTime, departmentName(device), payload)
 		case "custom_incident":
-			item := aliyun.Incident{
-				AccountType: row.ProductType,
-				ProviderID:  row.ProviderAlertID,
-				Title:       row.Title,
-				Level:       row.Severity,
-				CreateTime:  int64Value(payload["CreateTime"]),
-				UpdateTime:  int64Value(payload["UpdateTime"]),
-				Payload:     payload,
-				Assets:      mapSlice(payload["Assets"]),
-			}
-			if item.CreateTime == 0 && row.LastProviderTime != nil {
-				item.CreateTime = row.LastProviderTime.UnixMilli()
-			}
+			item := incidentFromRow(row, payload)
 			if device == nil {
 				device = findIncidentDevice(item, payload)
 			}
@@ -550,7 +550,7 @@ func (s *Service) refreshSparseMessages() error {
 			deviceID = device.ID
 		}
 		maskedMessage = s.maskMessage(message)
-		if err := alertdao.UpdateSnapshot(row.ID, deviceID, maskedPayload, maskedMessage, alerttools.ContentHash(maskedMessage)); err != nil {
+		if err := alertdao.UpdateSnapshot(ctx, row, deviceID, maskedPayload, maskedMessage, alerttools.ContentHash(maskedMessage)); err != nil {
 			return err
 		}
 		refreshed++
@@ -652,18 +652,21 @@ func containsMissingMessageField(message string) bool {
 	return false
 }
 
-func (s *Service) collectSuspEvents() error {
+func (s *Service) collectSuspEvents(ctx context.Context) error {
 	start, end, err := s.alertWindow("suspicious_event")
 	if err != nil {
 		return err
 	}
-	events, err := s.clients.PullSuspEvents(alertPageSize, alertMaxPages, start, end)
+	events, err := s.clients.PullSuspEvents(ctx, alertPageSize, alertMaxPages, start, end)
 	if err != nil {
 		return err
 	}
 	createdOrChanged := 0
 	autoWhitelisted := 0
 	for _, item := range events {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rawPayload := item.Payload
 		// 安骑士已经自动加白的精准防御告警无需再次进入人工研判、
 		// 入库或发送机器人通知。仅过滤自动加白成功，避免误丢手工
@@ -689,7 +692,7 @@ func (s *Service) collectSuspEvents() error {
 		fingerprint := makeFingerprint(fingerprintParts...)
 		lastProviderTime := parseProviderTime(item.LastTime, item.LastTimestamp)
 		firstProviderTime := alerttools.FirstProviderTime("suspicious_event", rawPayload, lastProviderTime)
-		device, _ := devicedao.Find(item.AccountType, item.UUID, item.InstanceID, item.InstanceName, item.PrivateIP)
+		device := resolveIncidentDevice(item.AccountType, hostIdentity(rawPayload))
 		var deviceID uint
 		if device != nil {
 			deviceID = device.ID
@@ -697,17 +700,17 @@ func (s *Service) collectSuspEvents() error {
 		message := s.maskMessage(buildSuspiciousAlertMessage(item, alertPayloadMap(payload), device))
 		now := time.Now()
 		row := &alertmodel.SecurityAlert{Source: "aliyun", ProductType: item.AccountType, AlertType: "suspicious_event", ProviderAlertID: providerID, Fingerprint: fingerprint, Title: item.Title, Severity: normalizeSuspiciousSeverity(item.Level), Status: "firing", DeviceID: deviceID, FirstProviderTime: firstProviderTime, LastSeenAt: now, LastProviderTime: lastProviderTime, OccurrenceCount: 1, LastPayload: marshal(payload), LastMessage: message, ContentHash: alerttools.ContentHash(message)}
-		result, err := alertdao.Upsert(row, alerttools.EventKey(row.AlertType, row.Fingerprint, row.ProviderAlertID, row.LastProviderTime, rawPayload))
+		result, err := alertdao.Upsert(ctx, row, alerttools.EventKey(row.AlertType, row.Fingerprint, row.ProviderAlertID, row.LastProviderTime, rawPayload))
 		if err != nil {
 			return err
 		}
 		if result.Changed() {
 			createdOrChanged++
-			s.notifyCollected(row, result)
+			s.notifyCollected(ctx, row, rawPayload, result)
 		}
 	}
 	logger.Infof("aliyun alerts collected: count=%d auto_whitelisted=%d new_or_changed=%d", len(events), autoWhitelisted, createdOrChanged)
-	return s.commitCursor("suspicious_event", end, len(events))
+	return s.commitCursor(ctx, "suspicious_event", end, len(events))
 }
 
 // isAutoWhitelistedSuspiciousEvent identifies the provider's explicit
@@ -721,26 +724,35 @@ func isAutoWhitelistedSuspiciousEvent(payload map[string]any) bool {
 	)
 }
 
-func (s *Service) collectAll() error {
-	if err := s.collectSuspEvents(); err != nil {
+func (s *Service) collectAll(ctx context.Context) (err error) {
+	defer func() {
+		if ctx.Err() == nil {
+			err = errors.Join(err, s.flushCollectedNotifications(ctx))
+		}
+	}()
+
+	if err := s.collectSuspEvents(ctx); err != nil {
 		return err
 	}
-	if err := s.collectHoneypots(); err != nil {
+	if err := s.collectHoneypots(ctx); err != nil {
 		return err
 	}
-	if err := s.collectFileProtect(); err != nil {
+	if err := s.collectFileProtect(ctx); err != nil {
 		return err
 	}
-	return s.collectIncidents()
+	return s.collectIncidents(ctx)
 }
 
-func (s *Service) collectHoneypots() error {
-	events, err := s.clients.PullHoneypotEvents(alertPageSize, alertMaxPages)
+func (s *Service) collectHoneypots(ctx context.Context) error {
+	events, err := s.clients.PullHoneypotEvents(ctx, alertPageSize, alertMaxPages)
 	if err != nil {
 		return err
 	}
 	changed := 0
 	for _, item := range events {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rawPayload := expandMergeFieldList(item.Payload)
 		payload := s.mask(rawPayload)
 		providerID := item.ProviderID
@@ -750,11 +762,7 @@ func (s *Service) collectHoneypots() error {
 		}
 		fingerprint := makeFingerprint(fingerprintParts...)
 		last := parseProviderTime("", item.LastTime)
-		device, _ := devicedao.Find(item.AccountType,
-			findValue(rawPayload, "uuid", "Uuid", "UUID", "aliyun_uuid", "AliyunUUID"),
-			findValue(rawPayload, "instanceId", "InstanceId", "instance_id", "InstanceID"),
-			findValue(rawPayload, "instanceName", "InstanceName", "instance_name"),
-			findValue(rawPayload, "dest_ip", "DestIp", "intranetIp", "IntranetIp", "private_ip", "PrivateIP"))
+		device := resolveIncidentDevice(item.AccountType, hostIdentity(rawPayload))
 		instanceName := findValue(payload, "instanceName", "InstanceName", "instance_name")
 		instanceID := findValue(payload, "instanceId", "InstanceId", "instance_id", "InstanceID")
 		privateIP := findValue(payload, "dest_ip", "DestIp", "intranetIp", "IntranetIp", "private_ip", "PrivateIP")
@@ -774,30 +782,33 @@ func (s *Service) collectHoneypots() error {
 			timeText(last), timeText(last), departmentName(device), alertPayloadMap(payload),
 		))
 		row := s.newAlert("aliyun", item.AccountType, "honeypot", providerID, fingerprint, item.Title, normalizeHoneypotSeverity(item.Level), device, alerttools.FirstProviderTime("honeypot", rawPayload, last), last, payload, message)
-		result, err := alertdao.Upsert(row, alerttools.EventKey(row.AlertType, row.Fingerprint, row.ProviderAlertID, row.LastProviderTime, rawPayload))
+		result, err := alertdao.Upsert(ctx, row, alerttools.EventKey(row.AlertType, row.Fingerprint, row.ProviderAlertID, row.LastProviderTime, rawPayload))
 		if err != nil {
 			return err
 		}
 		if result.Changed() {
 			changed++
-			s.notifyCollected(row, result)
+			s.notifyCollected(ctx, row, rawPayload, result)
 		}
 	}
 	logger.Infof("aliyun honeypot alerts collected: count=%d new_or_changed=%d", len(events), changed)
 	return nil
 }
 
-func (s *Service) collectFileProtect() error {
+func (s *Service) collectFileProtect(ctx context.Context) error {
 	start, end, err := s.alertWindow("core_file")
 	if err != nil {
 		return err
 	}
-	events, err := s.clients.PullFileProtectEvents(alertPageSize, alertMaxPages, start, end)
+	events, err := s.clients.PullFileProtectEvents(ctx, alertPageSize, alertMaxPages, start, end)
 	if err != nil {
 		return err
 	}
 	changed := 0
 	for _, item := range events {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rawPayload := item.Payload
 		payload := s.mask(rawPayload)
 		fingerprintParts := []any{"file_protect", item.AccountType, item.ProviderID, item.UUID, item.InstanceID, item.Title}
@@ -806,142 +817,58 @@ func (s *Service) collectFileProtect() error {
 		}
 		fingerprint := makeFingerprint(fingerprintParts...)
 		last := parseProviderTime("", item.LastTime)
-		device, _ := devicedao.Find(item.AccountType, item.UUID, item.InstanceID, item.InstanceName, item.PrivateIP)
+		device := resolveIncidentDevice(item.AccountType, hostIdentity(rawPayload))
 		message := s.maskMessage(buildCoreFileAlertMessage(item, alertPayloadMap(payload)))
 		row := s.newAlert("aliyun", item.AccountType, "core_file", item.ProviderID, fingerprint, item.Title, normalizeCoreFileSeverity(item.Level), device, alerttools.FirstProviderTime("core_file", rawPayload, last), last, payload, message)
-		result, err := alertdao.Upsert(row, alerttools.EventKey(row.AlertType, row.Fingerprint, row.ProviderAlertID, row.LastProviderTime, rawPayload))
+		result, err := alertdao.Upsert(ctx, row, alerttools.EventKey(row.AlertType, row.Fingerprint, row.ProviderAlertID, row.LastProviderTime, rawPayload))
 		if err != nil {
 			return err
 		}
 		if result.Changed() {
 			changed++
-			s.notifyCollected(row, result)
+			s.notifyCollected(ctx, row, rawPayload, result)
 		}
 	}
 	logger.Infof("aliyun core-file alerts collected: count=%d new_or_changed=%d", len(events), changed)
-	return s.commitCursor("core_file", end, len(events))
+	return s.commitCursor(ctx, "core_file", end, len(events))
 }
 
-func (s *Service) collectIncidents() error {
+func (s *Service) collectIncidents(ctx context.Context) error {
 	start, end, err := s.alertWindow("custom_incident")
 	if err != nil {
 		return err
 	}
-	events, err := s.clients.PullIncidents(alertPageSize, alertMaxPages, start, end)
+	events, err := s.clients.PullIncidents(ctx, alertPageSize, alertMaxPages, start, end)
 	if err != nil {
 		return err
 	}
 	changed := 0
 	for _, item := range events {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rawPayload := item.Payload
 		payload := s.mask(rawPayload)
-		lastMillis := item.UpdateTime
-		if lastMillis == 0 {
-			lastMillis = item.CreateTime
-		}
-		last := parseProviderTime("", lastMillis)
+		last := incidentLatestTime(rawPayload, item.CreateTime)
 		device := findIncidentDevice(item, rawPayload)
 		fingerprint := makeFingerprint("custom_incident", item.AccountType, item.ProviderID)
 		message := s.maskMessage(buildIncidentAlertMessage(item, alertPayloadMap(payload), device))
 		first := parseProviderTime("", item.CreateTime)
 		row := s.newAlert("aliyun", item.AccountType, "custom_incident", item.ProviderID, fingerprint, item.Title, normalizeIncidentSeverity(item.Level), device, first, last, payload, message)
-		result, err := alertdao.Upsert(row, alerttools.EventKey(row.AlertType, row.Fingerprint, row.ProviderAlertID, row.LastProviderTime, rawPayload))
+		result, err := alertdao.Upsert(ctx, row, alerttools.EventKey(row.AlertType, row.Fingerprint, row.ProviderAlertID, row.LastProviderTime, rawPayload))
 		if err != nil {
 			return err
 		}
-		if item.AssetLookupFailed && row.DeviceID == 0 {
-			count, fallback, retryErr := s.cursor.RecordIncidentAssetLookupFailure(row.Fingerprint, incidentAssetRetryLimit)
-			if retryErr != nil {
-				// Do not silently drop a security alert when Redis is unavailable.
-				logger.Warnf("record cloud siem asset lookup retry failed: alert_id=%d error=%v", row.ID, retryErr)
-				s.notifyCollected(row, alertdao.UpsertResult{NewAlert: true})
-			} else if fallback {
-				logger.Warnf("cloud siem asset lookup retries exhausted: alert_id=%d attempts=%d", row.ID, count)
-				s.notifyCollected(row, alertdao.UpsertResult{NewAlert: true})
-			}
-			continue
-		}
-		if row.DeviceID != 0 {
-			pending, retryErr := s.cursor.ClearIncidentAssetLookupFailure(row.Fingerprint)
-			if retryErr != nil {
-				logger.Warnf("clear cloud siem asset lookup retry failed: alert_id=%d error=%v", row.ID, retryErr)
-			}
-			if pending {
-				// Asset resolution recovered after a delayed retry. Force one message
-				// to the device's department even if the incident snapshot itself did
-				// not change during the retry window.
-				s.notifyCollected(row, alertdao.UpsertResult{NewAlert: true})
-				changed++
-				continue
-			}
-		}
 		if result.Changed() {
 			changed++
-			s.notifyCollected(row, result)
 		}
+		if result.NewAlert || result.PreviousPayload != row.LastPayload {
+			s.notifyCollected(ctx, row, rawPayload, result)
+		}
+
 	}
 	logger.Infof("cloud siem incidents collected: count=%d new_or_changed=%d", len(events), changed)
-	return s.commitCursor("custom_incident", end, len(events))
-}
-
-func (s *Service) notifyCollected(row *alertmodel.SecurityAlert, result alertdao.UpsertResult) {
-	if row == nil || !result.Changed() {
-		return
-	}
-	force := result.NewAlert || result.ContentChanged || row.AlertType != "suspicious_event"
-	allowed, err := s.cursor.ClaimNotification(row.Fingerprint, repeatedNotificationInterval, force)
-	if err != nil {
-		// Notification delivery is security-sensitive. Redis throttling failure is
-		// fail-open so an infrastructure issue cannot silently drop an alert.
-		logger.Warnf("claim alert notification window failed: alert_id=%d error=%v", row.ID, err)
-		allowed = true
-	}
-	if allowed {
-		if err := s.notifyMessage(row, "", "", nil); err != nil {
-			logger.Warnf("send collected alert notification failed: alert_id=%d error=%v", row.ID, err)
-		}
-	}
-}
-
-func (s *Service) notifyMessage(row *alertmodel.SecurityAlert, by, note string, confirmedAt *time.Time) error {
-	if s == nil || s.notifier == nil || row == nil {
-		if row != nil {
-			logger.Warnf("alert notification skipped: alert_id=%d reason=notification service is unavailable", row.ID)
-		}
-		return fmt.Errorf("通知服务不可用")
-	}
-	if !s.notifier.Enabled() {
-		logger.Warnf("alert notification skipped: alert_id=%d reason=robot notifications are disabled", row.ID)
-		return fmt.Errorf("机器人通知未启用")
-	}
-	// Cloud SIEM 事件可能同时涉及多台主机。按分组系统把主机拆到各自部门后，
-	// 每个部门群只收到本部门主机的内容；只涉及一个部门时保持原有单条发送。
-	if routes := s.incidentRoutes(row); len(routes) > 1 {
-		return s.notifyIncidentRoutes(row, routes, by, note, confirmedAt)
-	}
-	device := s.notificationDevice(row)
-	message := s.alertGroupMessage(row, device, by, note, confirmedAt)
-	departmentID := uint(0)
-	deviceID := uint(0)
-	if device != nil {
-		departmentID = device.DepartmentID
-		deviceID = device.ID
-	}
-	robotID, dutyUser, err := resolveNotifyTarget(row.ID, deviceID, departmentID)
-	if err != nil {
-		return err
-	}
-	route := "department"
-	if departmentID == 0 {
-		route = "fallback"
-	}
-	logger.Infof("routing alert notification: alert_id=%d alert_type=%s device_id=%d department_id=%d route=%s im_id=%d", row.ID, row.AlertType, deviceID, departmentID, route, robotID)
-	message = appendDutyMention(message, dutyUser)
-	if err := s.notifier.Notify(context.Background(), robotID, message); err != nil {
-		logger.Warnf("send alert notification failed: alert_id=%d department_id=%d error=%v", row.ID, departmentID, err)
-		return fmt.Errorf("发送告警群消息失败：%w", err)
-	}
-	return nil
+	return s.commitCursor(ctx, "custom_incident", end, len(events))
 }
 
 // resolveNotifyTarget 返回部门（departmentID 为 0 时为未分组默认群）对应的机器人
@@ -979,7 +906,7 @@ func (s *Service) notifyConfirmedMessage(row *alertmodel.SecurityAlert, by, note
 	if s == nil || s.notifier == nil || row == nil {
 		return false, fmt.Errorf("通知服务不可用")
 	}
-	if err := s.notifyMessage(row, by, note, &confirmedAt); err != nil {
+	if err := s.notifyMessage(context.Background(), row, jsonObject(row.LastPayload), by, note, &confirmedAt, alertdao.UpsertResult{}); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -989,7 +916,7 @@ func (s *Service) notifyConfirmedMessage(row *alertmodel.SecurityAlert, by, note
 // message is sent. The provider may expose the host association only in Assets
 // (rather than AlertDetails), and this final check prevents a transient parse
 // miss from routing an otherwise associated host to the unassigned robot.
-func (s *Service) notificationDevice(row *alertmodel.SecurityAlert) *devicemodel.Device {
+func (s *Service) notificationDevice(ctx context.Context, row *alertmodel.SecurityAlert) *devicemodel.Device {
 	if row == nil {
 		return nil
 	}
@@ -1009,7 +936,7 @@ func (s *Service) notificationDevice(row *alertmodel.SecurityAlert) *devicemodel
 	item := aliyun.Incident{AccountType: row.ProductType, ProviderID: row.ProviderAlertID, Assets: mapSlice(payload["Assets"])}
 	device := findIncidentDevice(item, payload)
 	if device == nil && s.clients != nil && row.ProviderAlertID != "" {
-		assets, err := s.clients.IncidentAssets(row.ProductType, row.ProviderAlertID)
+		assets, err := s.clients.IncidentAssets(ctx, row.ProductType, row.ProviderAlertID)
 		if err != nil {
 			logger.Warnf("resolve cloud siem notification device failed: alert_id=%d incident_uuid=%s error=%v", row.ID, row.ProviderAlertID, err)
 		} else {
@@ -1025,7 +952,7 @@ func (s *Service) notificationDevice(row *alertmodel.SecurityAlert) *devicemodel
 	}
 	row.DeviceID = device.ID
 	if row.ID != 0 {
-		if err := alertdao.BindDevice(row.ID, device.ID); err != nil {
+		if err := alertdao.BindDevice(ctx, row.ID, device.ID); err != nil {
 			logger.Warnf("persist cloud siem notification device failed: alert_id=%d device_id=%d error=%v", row.ID, device.ID, err)
 		}
 	}
@@ -1051,121 +978,21 @@ func requestUserID(authUser *user.AuthUser) int {
 }
 
 func findIncidentDevice(item aliyun.Incident, payload map[string]any) *devicemodel.Device {
-	// Incident Assets are the provider's direct asset association. Prefer them
-	// to fields in AlertDetails, which can also contain a container entity UUID.
 	for _, asset := range item.Assets {
 		if device := findDeviceByAsset(item.AccountType, asset); device != nil {
 			return device
 		}
 	}
-	if device := findDeviceByValues(item.AccountType,
-		findIncidentValue(payload, "uuid", "Uuid", "UUID", "aliyun_uuid", "AliyunUUID"),
-		findIncidentValue(payload, "instanceId", "InstanceId", "instance_id", "InstanceID"),
-		findIncidentValue(payload, "instanceName", "InstanceName", "instance_name"),
-		findIncidentValue(payload, "intranetIp", "IntranetIp", "private_ip", "PrivateIP", "host_ip", "HostIp", "dest_ip", "DestIp")); device != nil {
-		return device
-	}
-	// 同账号类型的查询均未命中时，再跨账号类型按实例名匹配。
-	// 只有实例名精确匹配且结果唯一时才关联，跨账号仅凭 IP 匹配不安全。
-	names := []string{findIncidentValue(payload, "instanceName", "InstanceName", "instance_name")}
-	for _, asset := range item.Assets {
-		names = append(names, incidentAssetDeviceValues(asset).instanceName)
-	}
-	var match *devicemodel.Device
-	for _, name := range names {
-		device, err := devicedao.FindUniqueAliyunDeviceByName(name)
-		if err != nil {
-			if !devicedao.IsNotFound(err) {
-				logger.Warnf("cross-account-type device lookup failed: error=%v", err)
-				return nil
-			}
-			continue
+	for _, detail := range mapSlice(payload["AlertDetails"]) {
+		if device := resolveIncidentDevice(item.AccountType, hostIdentity(incidentAlertContent(detail))); device != nil {
+			return device
 		}
-		if match != nil && match.ID != device.ID {
-			return nil
-		}
-		match = device
 	}
-	if match != nil {
-		return match
-	}
-	return nil
+	return resolveIncidentDevice(item.AccountType, hostIdentity(payload))
 }
 
 func findDeviceByAsset(accountType string, asset map[string]any) *devicemodel.Device {
-	values := incidentAssetDeviceValues(asset)
-	return findDeviceByValues(accountType, values.uuid, values.instanceID, values.instanceName, values.privateIP)
-}
-
-type incidentDeviceValues struct {
-	uuid         string
-	instanceID   string
-	instanceName string
-	privateIP    string
-}
-
-// findIncidentValue is deliberately scoped to Cloud SIEM incidents. The Cloud
-// SIEM SDK preserves AlertDetails as []map[string]any before persistence,
-// while generic findValue only walks []any. Looking inside each detail here
-// makes first-time routing independent of later rebinds after JSON decoding.
-func findIncidentValue(payload map[string]any, keys ...string) string {
-	if value := findValue(payload, keys...); value != "" {
-		return value
-	}
-	for _, detail := range mapSlice(payload["AlertDetails"]) {
-		if value := findValue(detail, keys...); value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
-func incidentAssetDeviceValues(asset map[string]any) incidentDeviceValues {
-	values := incidentDeviceValues{}
-	for _, info := range mapSlice(asset["AssetInfo"]) {
-		key := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(fmt.Sprint(info["Key"])), "-", "_"), ".", "_"))
-		value := strings.TrimSpace(fmt.Sprint(info["Values"]))
-		if value == "" || value == "<nil>" {
-			continue
-		}
-		switch {
-		case key == "uuid" || key == "host_uuid" || key == "hostuuid" || key == "aliyun_uuid" || key == "aliyunuuid":
-			if values.uuid == "" {
-				values.uuid = value
-			}
-		case strings.Contains(key, "instance") && strings.Contains(key, "id"):
-			if values.instanceID == "" {
-				values.instanceID = value
-			}
-		case strings.Contains(key, "instance") && strings.Contains(key, "name"), strings.Contains(key, "host_name"), strings.Contains(key, "hostname"):
-			if values.instanceName == "" {
-				values.instanceName = value
-			}
-		case key == "host_ip" || strings.Contains(key, "intranet_ip") || strings.Contains(key, "private_ip") || strings.HasSuffix(key, "_ip") && strings.Contains(key, "inner"):
-			if values.privateIP == "" {
-				values.privateIP = value
-			}
-		}
-	}
-
-	// Some asset responses expose identifiers as top-level fields rather than
-	// inside AssetInfo. AssetName is useful as a last-resort match for host
-	// assets, while AssetId is deliberately not treated as an Alibaba UUID.
-	if values.uuid == "" {
-		values.uuid = findValue(asset, "AssetUuid", "HostUuid", "HostUUID", "Uuid", "UUID")
-	}
-	if values.instanceName == "" {
-		values.instanceName = findValue(asset, "AssetName", "InstanceName", "HostName", "Hostname")
-	}
-	if values.privateIP == "" {
-		values.privateIP = findValue(asset, "IntranetIp", "IntranetIP", "PrivateIp", "PrivateIP", "HostIp", "host_ip")
-	}
-	return values
-}
-
-func findDeviceByValues(accountType, uuid, instanceID, instanceName, privateIP string) *devicemodel.Device {
-	device, _ := devicedao.FindInAccount(accountType, uuid, instanceID, instanceName, privateIP)
-	return device
+	return resolveIncidentDevice(accountType, hostIdentity(asset))
 }
 
 func mapSlice(value any) []map[string]any {
@@ -1191,7 +1018,7 @@ func (s *Service) alertWindow(productType string) (int64, int64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	if found {
+	if found || productType == "custom_incident" {
 		return start, end, nil
 	}
 	// Redis 游标首次建立时，优先复用已有告警的时间，避免部署升级后
@@ -1206,7 +1033,10 @@ func (s *Service) alertWindow(productType string) (int64, int64, error) {
 	return start, end, nil
 }
 
-func (s *Service) commitCursor(productType string, end int64, count int) error {
+func (s *Service) commitCursor(ctx context.Context, productType string, end int64, count int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return s.cursor.Commit(productType, end, count)
 }
 
@@ -1795,8 +1625,7 @@ func buildIncidentAlertMessage(item aliyun.Incident, payload map[string]any, dev
 	writeMarkdownField(&b, "📑 告警名称", item.Title)
 	writeMarkdownField(&b, "🆔 告警编号", item.ProviderID)
 	writeMarkdownField(&b, "🚨 告警等级", coreSeverityText(normalizeIncidentSeverity(item.Level)))
-	// 告警时间展示事件的最近更新时间；上游没有更新时间时才回退到创建时间。
-	writeMarkdownField(&b, "⏱ 告警时间", formatMessageTime(incidentAlertTime(item)))
+	writeMarkdownField(&b, "⏱ 告警时间", timeText(incidentLatestTime(payload, item.CreateTime)))
 	writeMarkdownField(&b, "☁ 告警来源", accountEditionText(item.AccountType))
 	b.WriteString("\n**🏷 内容：**")
 	lines := incidentContentLines(payload)
@@ -1979,12 +1808,6 @@ func (s *Service) alertGroupMessage(row *alertmodel.SecurityAlert, device *devic
 	if isLoginGroupAlert(row) {
 		message, _ := s.masker.Apply(loginGroupMessage(row, device, by, note, confirmedAt)).(string)
 		return message
-	}
-	if row.AlertType == "custom_incident" && row.LastProviderTime != nil {
-		// 历史快照里的告警时间可能还是事件创建时间，发送时统一换成最近更新时间。
-		refreshed := *row
-		refreshed.LastMessage = withLatestIncidentTime(row.LastMessage, *row.LastProviderTime)
-		row = &refreshed
 	}
 	if confirmedAt == nil {
 		return row.LastMessage
@@ -2179,11 +2002,6 @@ func incidentContentLines(payload map[string]any) []string {
 // wins over the generic entity list.
 func incidentAlertContent(alert map[string]any) map[string]any {
 	content := make(map[string]any, len(alert))
-	// EntityList can include the source IP as a generic entity. It must not
-	// overwrite the affected host fields supplied by the concrete alert.
-	for _, entity := range jsonObjectList(alert["EntityList"]) {
-		mergeMap(content, entity)
-	}
 	mergeMap(content, alert)
 	mergeMap(content, jsonObject(alert["AlertDetail"]))
 	mergeMap(content, jsonObject(alert["ExtendContent"]))
@@ -2249,84 +2067,9 @@ func incidentAlertContentLines(alert map[string]any) []string {
 
 // incidentAssetName keeps IP-valued provider entity labels out of the asset
 // name field, allowing buildIncidentAlertMessage to use the linked device name.
-func incidentAssetName(asset map[string]any) string {
-	for _, key := range []string{"InstanceName", "instance_name", "HostName", "host_name", "AssetName", "asset_name", "entity_name"} {
-		name := incidentDisplayValue(asset, key)
-		if name != "" && net.ParseIP(name) == nil {
-			return name
-		}
-	}
-	for _, info := range mapSlice(asset["AssetInfo"]) {
-		key := strings.ToLower(messageValue(info["Key"]))
-		if strings.Contains(key, "instance") && strings.Contains(key, "name") || strings.Contains(key, "host_name") || strings.Contains(key, "hostname") {
-			name := usefulIncidentValue(messageValue(info["Values"]))
-			if name != "" && net.ParseIP(name) == nil {
-				return name
-			}
-		}
-	}
-	return ""
-}
+func incidentAssetName(asset map[string]any) string { return hostIdentity(asset).instanceName }
 
-func incidentHostIP(content map[string]any) string {
-	if ip := incidentDisplayValue(content, "IntranetIp", "PrivateIP", "private_ip", "host_ip", "dest_ip", "ip"); ip != "" {
-		return ip
-	}
-	// Preserve IP-only asset labels as addresses when no host name is known.
-	for _, key := range []string{"AssetName", "asset_name", "entity_name"} {
-		if ip := incidentDisplayValue(content, key); net.ParseIP(ip) != nil {
-			return ip
-		}
-	}
-	return incidentDisplayValue(content, "src_ip")
-}
-
-// incidentDisplayValue respects alias priority and checks direct fields before
-// nested fields. Sorted traversal makes repeated rendering of one payload stable.
-func incidentDisplayValue(value any, aliases ...string) string {
-	var lookup func(any, string) string
-	lookup = func(value any, alias string) string {
-		switch item := value.(type) {
-		case map[string]any:
-			keys := make([]string, 0, len(item))
-			for key := range item {
-				keys = append(keys, key)
-			}
-			sort.Strings(keys)
-			for _, key := range keys {
-				if strings.EqualFold(key, alias) {
-					if text := usefulIncidentValue(messageValue(item[key])); text != "" {
-						return text
-					}
-				}
-			}
-			for _, key := range keys {
-				if text := lookup(item[key], alias); text != "" {
-					return text
-				}
-			}
-		case []any:
-			for _, child := range item {
-				if text := lookup(child, alias); text != "" {
-					return text
-				}
-			}
-		case []map[string]any:
-			for _, child := range item {
-				if text := lookup(child, alias); text != "" {
-					return text
-				}
-			}
-		}
-		return ""
-	}
-	for _, alias := range aliases {
-		if text := lookup(value, alias); text != "" {
-			return text
-		}
-	}
-	return ""
-}
+func incidentHostIP(content map[string]any) string { return hostIdentity(content).privateIP }
 
 func usefulIncidentValue(value string) string {
 	value = strings.TrimSpace(messageValue(value))

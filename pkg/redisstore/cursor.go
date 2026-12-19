@@ -1,24 +1,21 @@
 package redisstore
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"xops-aegis-guard/pkg/cache"
 )
 
 const (
-	keyPrefix          = "xops-aegis-guard:alert-cursor:"
-	notificationPrefix = "xops-aegis-guard:alert-notify:"
-	assetRetryPrefix   = "xops-aegis-guard:alert-asset-retry:"
-	lockKey            = "xops-aegis-guard:alert-lock"
-	overlap            = 2 * time.Minute
-	initialWindow      = 24 * time.Hour
-	assetRetryTTL      = 24 * time.Hour
+	keyPrefix     = "xops-aegis-guard:alert-cursor:"
+	lockKey       = "xops-aegis-guard:alert-lock"
+	overlap       = 2 * time.Minute
+	initialWindow = 24 * time.Hour
 )
 
 var ErrUnavailable = errors.New("redis cursor store is unavailable")
@@ -30,11 +27,6 @@ type Cursor struct {
 }
 
 type Store struct{}
-
-type assetRetryState struct {
-	Count        int  `json:"count"`
-	FallbackSent bool `json:"fallback_sent"`
-}
 
 func New() *Store { return &Store{} }
 
@@ -65,111 +57,69 @@ func (s *Store) Commit(productType string, end int64, count int) error {
 	return cache.Set(keyPrefix+productType, cursor, 0)
 }
 
-// ClaimNotification atomically reserves a notification window. Force is used
-// for new alerts and meaningful content changes; time-only refreshes use NX so
-// multiple collectors and frequent provider updates cannot flood the robot.
-func (s *Store) ClaimNotification(identity string, ttl time.Duration, force bool) (bool, error) {
-	if s == nil {
-		return false, ErrUnavailable
+var ErrLockHeld = errors.New("previous round still running")
+
+// WithRenewingLock cancels the work when the lease can no longer be renewed.
+func (s *Store) WithRenewingLock(ctx context.Context, name string, ttl time.Duration, work func(context.Context) error) error {
+	key, token, err := s.acquire(name, ttl)
+	if err != nil {
+		return err
 	}
-	identity = strings.TrimSpace(identity)
-	if identity == "" {
-		return false, errors.New("notification identity is empty")
-	}
-	key := notificationPrefix + identity
-	if force {
-		if err := cache.Set(key, time.Now().Unix(), ttl); err != nil {
-			return false, fmt.Errorf("mark alert notification: %w", err)
+	defer cache.CompareAndDelete(key, token)
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				ok, err := cache.CompareAndExpire(key, token, ttl)
+				if err != nil || !ok {
+					cancel(fmt.Errorf("%s lease lost (renewed=%t): %v", name, ok, err))
+					return
+				}
+			}
 		}
-		return true, nil
-	}
-	ok, err := cache.SetNX(key, time.Now().Unix(), ttl)
-	if err != nil {
-		return false, fmt.Errorf("claim alert notification: %w", err)
-	}
-	return ok, nil
-}
-
-// RecordIncidentAssetLookupFailure records a transient Cloud SIEM asset lookup
-// failure. It returns true exactly once when the configured retry threshold is
-// reached, allowing the caller to safely notify the unassigned robot.
-func (s *Store) RecordIncidentAssetLookupFailure(identity string, threshold int) (count int, shouldFallback bool, err error) {
-	if s == nil {
-		return 0, false, ErrUnavailable
-	}
-	identity = strings.TrimSpace(identity)
-	if identity == "" {
-		return 0, false, errors.New("incident asset retry identity is empty")
-	}
-	if threshold <= 0 {
-		threshold = 1
-	}
-	key := assetRetryPrefix + identity
-	state := assetRetryState{}
-	if err := cache.Get(key, &state); err != nil && !cache.IsMissing(err) {
-		return 0, false, fmt.Errorf("read incident asset retry: %w", err)
-	}
-	state.Count++
-	if state.Count >= threshold && !state.FallbackSent {
-		state.FallbackSent = true
-		shouldFallback = true
-	}
-	if err := cache.Set(key, state, assetRetryTTL); err != nil {
-		return state.Count, false, fmt.Errorf("write incident asset retry: %w", err)
-	}
-	return state.Count, shouldFallback, nil
-}
-
-// ClearIncidentAssetLookupFailure removes a pending retry state after a later
-// collection can associate the incident with a device. Its return value tells
-// the caller whether a delayed, department-routed notification is required.
-func (s *Store) ClearIncidentAssetLookupFailure(identity string) (bool, error) {
-	if s == nil {
-		return false, ErrUnavailable
-	}
-	identity = strings.TrimSpace(identity)
-	if identity == "" {
-		return false, errors.New("incident asset retry identity is empty")
-	}
-	key := assetRetryPrefix + identity
-	var state assetRetryState
-	err := cache.Get(key, &state)
-	if cache.IsMissing(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("read incident asset retry: %w", err)
-	}
-	if _, err := cache.Del(key); err != nil {
-		return false, fmt.Errorf("clear incident asset retry: %w", err)
-	}
-	return state.Count > 0, nil
-}
-
-func (s *Store) AcquireLock(ttl time.Duration) (func(), error) {
-	return s.AcquireNamedLock("alert", ttl)
+	}()
+	workErr := work(ctx)
+	cause := context.Cause(ctx)
+	cancel(nil)
+	<-done
+	return errors.Join(workErr, cause)
 }
 
 func (s *Store) AcquireNamedLock(name string, ttl time.Duration) (func(), error) {
+	key, token, err := s.acquire(name, ttl)
+	if err != nil {
+		return nil, err
+	}
+	return func() { _, _ = cache.CompareAndDelete(key, token) }, nil
+}
+
+func (s *Store) acquire(name string, ttl time.Duration) (string, string, error) {
 	if s == nil {
-		return nil, ErrUnavailable
+		return "", "", ErrUnavailable
 	}
 	tokenBytes := make([]byte, 16)
 	if _, err := rand.Read(tokenBytes); err != nil {
-		return nil, fmt.Errorf("generate redis lock token: %w", err)
+		return "", "", fmt.Errorf("generate redis lock token: %w", err)
 	}
 	token := hex.EncodeToString(tokenBytes)
 	key := lockKey + ":" + name
 	ok, err := cache.SetNX(key, token, ttl)
 	if err != nil {
-		return nil, fmt.Errorf("acquire alert lock: %w", err)
+		return "", "", fmt.Errorf("acquire alert lock: %w", err)
 	}
 	if !ok {
-		return nil, errors.New("alert collection is already running")
+		return "", "", ErrLockHeld
 	}
-	return func() {
-		_, _ = cache.CompareAndDelete(key, token)
-	}, nil
+	return key, token, nil
 }
 
 const tgRemindPrefix = "xops-aegis-guard:tg-remind:"
