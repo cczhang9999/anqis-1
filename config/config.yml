@@ -18,7 +18,7 @@ logger:
 
 legal_tender_db:
   # 调试模式开关
-  debug: false
+  debug: true
   # mysql连接
   # connection: root:f5Vcnk8H3NgWC045NPbS@tcp(172.30.82.50:3306)/tracing_sas_view?charset=utf8&parseTime=True&loc=Local
   connection: "3xCU5SpxfEnUwk8.root:1VKgyv04Tsz1YfLW@tcp(gateway01.ap-southeast-1.prod.aws.tidbcloud.com:4000)/xops_aegis_guard?tls=true&charset=utf8mb4&parseTime=True&loc=Local"
