@@ -87,7 +87,10 @@ func (s *Service) remindDepartment(dept departmentmodel.Department, now time.Tim
 			}
 			continue
 		}
-		message := tgMaskMessage(s.alertGroupMessage(msgRow, device, "", "", nil), tgKnownFromDevice(device))
+		message := tgMaskMessage(
+			formatTGAlertTimes(s.alertGroupMessage(msgRow, device, "", "", nil)),
+			tgKnownFromDevice(device),
+		)
 		message = fmt.Sprintf("⏰ 超过%d分钟无人确认（已持续 %d 分钟）\n%s",
 			int(tgRemindAfter.Minutes()), int(now.Sub(rows[i].PendingSince).Minutes()), message)
 		if err := s.notifier.Notify(context.Background(), int(*dept.TGRobotID), message); err != nil {
@@ -159,4 +162,31 @@ func tgKnownFromDevice(device *devicemodel.Device) tgKnownValues {
 		InstanceName: device.InstanceName, PrivateIP: device.PrivateIP,
 		InstanceID: device.InstanceID, UUID: device.AliyunUUID, OSName: device.OSName,
 	}
+}
+
+var tgAlertTimestamp = regexp.MustCompile(
+	`\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})`,
+)
+
+// formatTGAlertTimes 将 TG 消息中的带时区时间转换为北京时间。
+func formatTGAlertTimes(message string) string {
+	lines := strings.Split(message, "\n")
+	location := time.FixedZone("UTC+8", 8*60*60)
+
+	for i, line := range lines {
+		// 只处理包含“时间”的行。
+		if !strings.Contains(line, "时间") {
+			continue
+		}
+
+		lines[i] = tgAlertTimestamp.ReplaceAllStringFunc(line, func(value string) string {
+			parsed, err := time.Parse(time.RFC3339Nano, value)
+			if err != nil {
+				return value
+			}
+			return parsed.In(location).Format(time.DateTime)
+		})
+	}
+
+	return strings.Join(lines, "\n")
 }
