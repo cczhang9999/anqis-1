@@ -17,7 +17,7 @@ type TGCandidate struct {
 // 入库时间不晚于 overdueBefore。设备属于该部门，或是 Cloud SIEM 事件（可能跨部门，
 // 由调用方再按主机拆分判断）。lastSeenAfter 限制只看近期仍在出现的告警，避免历史存量。
 func ListOverdueUnconfirmed(departmentID uint, overdueBefore, lastSeenAfter time.Time, limit int) ([]TGCandidate, error) {
-	const pendingSince = "(SELECT MIN(o.created_at) FROM security_alert_occurrences o WHERE o.alert_id = security_alerts.id AND o.confirmed_at IS NULL)"
+	const pendingSince = "(SELECT MIN(o.occurred_at) FROM security_alert_occurrences o WHERE o.alert_id = security_alerts.id AND o.confirmed_at IS NULL)"
 	var rows []TGCandidate
 	err := db.GetOrm().Model(&model.SecurityAlert{}).
 		Select("security_alerts.*, "+pendingSince+" AS pending_since").
