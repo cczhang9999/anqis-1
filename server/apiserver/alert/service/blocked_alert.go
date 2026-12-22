@@ -2,20 +2,18 @@ package service
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
 	"xops-aegis-guard/logger"
 	"xops-aegis-guard/pkg/aliyun"
 	"xops-aegis-guard/pkg/redisstore"
-	departmentdao "xops-aegis-guard/server/apiserver/department/dao"
 )
 
 const (
 	blockedCursor = "blocked_event"
-	// 安全组告警群取“部门告警群配置”中该名称部门的告警群。
-	securityDepartmentName = "安全组"
+	// 安全组告警群的机器人 ID。
+	securityRobotID = 50
 	// 告警可能在“自动拦截中”停留一段时间，每轮至少回看这么久，重复记录由去重拦掉。
 	blockedLookback = 30 * time.Minute
 	// 同一事件同一发生时间在此期间内只转发一次。
@@ -29,15 +27,6 @@ func (s *Service) collectBlockedEvents(ctx context.Context) error {
 	if !s.notifier.Enabled() {
 		return nil
 	}
-	department, err := departmentdao.GetEnabledByName(securityDepartmentName)
-	if err != nil {
-		return fmt.Errorf("读取安全组告警群失败：%w", err)
-	}
-	if department == nil || department.RobotID == 0 {
-		logger.Warnf("blocked alerts not forwarded: department=%s is missing, disabled or has no alert group", securityDepartmentName)
-		return nil
-	}
-	robotID := department.RobotID
 	start, end, found, err := s.cursor.Window(blockedCursor, time.Now())
 	if err != nil {
 		return err
@@ -57,7 +46,7 @@ func (s *Service) collectBlockedEvents(ctx context.Context) error {
 		payload := alertPayloadMap(s.mask(item.Payload))
 		notice := redisstore.Notification{
 			AlertType: blockedCursor,
-			RobotID:   robotID,
+			RobotID:   securityRobotID,
 			Title:     item.Title,
 			Text:      s.maskMessage(buildBlockedAlertMessage(item, payload)),
 		}

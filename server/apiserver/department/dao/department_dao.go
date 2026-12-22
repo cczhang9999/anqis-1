@@ -91,13 +91,3 @@ func ListWithTGRobot() ([]model.Department, error) {
 	err := db.GetOrm().Where("enabled = ? AND tg_robot_id > 0", true).Order("id").Find(&rows).Error
 	return rows, err
 }
-
-// GetEnabledByName 按部门名称查找已启用的部门，不存在时返回 nil。
-func GetEnabledByName(name string) (*model.Department, error) {
-	var rows []model.Department
-	err := db.GetOrm().Where("name = ? AND enabled = ?", name, true).Order("id").Limit(1).Find(&rows).Error
-	if err != nil || len(rows) == 0 {
-		return nil, err
-	}
-	return &rows[0], nil
-}
