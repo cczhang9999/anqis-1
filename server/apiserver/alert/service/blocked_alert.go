@@ -2,11 +2,11 @@ package service
 
 import (
 	"context"
-	"strings"
+	"encoding/json"
+	"fmt"
 	"time"
 
 	"xops-aegis-guard/logger"
-	"xops-aegis-guard/pkg/aliyun"
 )
 
 const (
@@ -32,24 +32,20 @@ func (s *Service) collectBlockedEvents(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		payload := alertPayloadMap(s.mask(item.Payload))
-		logger.Infof("aliyun blocked alert: %s", s.maskMessage(buildBlockedAlertMessage(item, payload)))
+		data, err := json.Marshal(item)
+		if err != nil {
+			return fmt.Errorf("encode blocked alert: %w", err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return fmt.Errorf("decode blocked alert: %w", err)
+		}
+		data, err = json.Marshal(s.mask(fields))
+		if err != nil {
+			return fmt.Errorf("encode masked blocked alert: %w", err)
+		}
+		logger.Infof("aliyun blocked alert: %s", data)
 	}
 	logger.Infof("aliyun blocked alerts collected: count=%d", len(events))
 	return s.commitCursor(ctx, blockedCursor, end, len(events))
-}
-
-func buildBlockedAlertMessage(item aliyun.SuspEvent, payload map[string]any) string {
-	var b strings.Builder
-	writeMarkdownField(&b, "📑 告警名称", item.Title)
-	writeMarkdownField(&b, "🆔 告警编号", firstNonEmptyMessage(item.ProviderID, item.UniqueInfo))
-	writeMarkdownField(&b, "🚨 告警等级", coreSeverityText(normalizeSuspiciousSeverity(item.Level)))
-	writeMarkdownField(&b, "⏱ 告警时间", firstNonEmptyMessage(item.LastTime, item.OccurrenceTime))
-	writeMarkdownField(&b, "☁ 告警来源", accountEditionText(item.AccountType))
-	writeMarkdownField(&b, "🛡 处置结果", "精准防御自动拦截成功")
-	writeMarkdownField(&b, "资产", item.InstanceName)
-	writeMarkdownField(&b, "ip", item.PrivateIP)
-	writeSuspiciousImportantDetails(&b, payload)
-	writeMarkdownField(&b, "描述", firstNonEmptyMessage(detailValue(payload, "描述", "事件描述"), item.Description))
-	return b.String()
 }
