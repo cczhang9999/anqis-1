@@ -83,6 +83,8 @@ type Robot struct {
 	TimeoutSeconds int    `mapstructure:"timeout_seconds"`
 	TelegramToken  string `mapstructure:"telegram_token"`
 	TelegramChatID string `mapstructure:"telegram_chat_id"`
+	// SecurityRobotID 安全组告警群的 im_id，用于接收精准防御自动拦截告警；0 表示不转发。
+	SecurityRobotID int `mapstructure:"security_robot_id"`
 }
 
 type Desensitize struct {

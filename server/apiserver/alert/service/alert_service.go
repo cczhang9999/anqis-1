@@ -731,6 +731,10 @@ func (s *Service) collectAll(ctx context.Context) (err error) {
 		}
 	}()
 
+	// 拦截告警只做转发，失败不影响其他告警采集，下一轮会按原游标重试。
+	if err := s.collectBlockedEvents(ctx); err != nil {
+		logger.Errorf("forward blocked alerts failed: %v", err)
+	}
 	if err := s.collectSuspEvents(ctx); err != nil {
 		return err
 	}
@@ -2062,7 +2066,7 @@ func incidentAlertContentLines(alert map[string]any) []string {
 	if usefulIncidentValue(description) != "" && usefulIncidentValue(command) == "" {
 		lines = append(lines, "描述："+messageValue(description))
 	}
-	return lines
+	return append(lines, incidentEvidenceLines(content, lines)...)
 }
 
 // incidentAssetName keeps IP-valued provider entity labels out of the asset

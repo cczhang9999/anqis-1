@@ -65,6 +65,7 @@ robot:
   timeout_seconds: 10
   telegram_token: "9044833119:AAHiEedhBVtnMzjslNgLjQU9SOQN_C3-cOg"
   telegram_chat_id: "@hhhh444ggg"
-
+  # 安全组告警群 im_id：精准防御自动拦截的告警转发到这里；0 表示不转发
+  security_robot_id: 0
 desensitize:
   enabled: true

@@ -184,7 +184,8 @@ func (c *Clients) PullFileProtectEvents(ctx context.Context, pageSize, maxPages 
 			for _, item := range events {
 				instanceName := stringFromAny(item["InstanceName"])
 				procPath := stringFromAny(item["ProcPath"])
-				if !strings.Contains(instanceName, "prod") || strings.Contains(procPath, "/usr/local/aegis/") {
+				// 排除安骑士自身进程产生的文件变更 兼容处理
+				if strings.Contains(procPath, "/usr/local/aegis/") {
 					continue
 				}
 				providerID := firstNonEmpty(stringFromAny(item["Id"]), stringFromAny(item["EventId"]))
@@ -542,7 +543,24 @@ type SuspEvent struct {
 	Payload        map[string]any
 }
 
+// DescribeSuspEvents 的 Status 筛选值。
+const (
+	suspStatusPending     = "1"   // 待处理
+	suspStatusAutoBlocked = "513" // 自动拦截完毕
+	suspTypePreciseDef    = "精准防御"
+)
+
+// PullSuspEvents 拉取待处理告警。
 func (c *Clients) PullSuspEvents(ctx context.Context, pageSize, maxPages int, start, end int64) ([]SuspEvent, error) {
+	return c.pullSuspEvents(ctx, suspStatusPending, "", pageSize, maxPages, start, end)
+}
+
+// PullBlockedEvents 拉取精准防御已自动拦截完毕的告警。
+func (c *Clients) PullBlockedEvents(ctx context.Context, pageSize, maxPages int, start, end int64) ([]SuspEvent, error) {
+	return c.pullSuspEvents(ctx, suspStatusAutoBlocked, suspTypePreciseDef, pageSize, maxPages, start, end)
+}
+
+func (c *Clients) pullSuspEvents(ctx context.Context, status, parentType string, pageSize, maxPages int, start, end int64) ([]SuspEvent, error) {
 	var result []SuspEvent
 	for _, account := range c.Accounts {
 		if !isSupportedAccount(account) {
@@ -552,9 +570,12 @@ func (c *Clients) PullSuspEvents(ctx context.Context, pageSize, maxPages int, st
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			// 仅拉取待处理告警。安骑士会继续返回已处理、加白和误报记录，
-			// 但它们不应再次进入本系统的告警、入库或机器人通知流程。
-			req := (&sas.DescribeSuspEventsRequest{}).SetCurrentPage(strconv.Itoa(page)).SetPageSize(strconv.Itoa(pageSize)).SetStatus("1").SetTimeStart(formatTime(start)).SetTimeEnd(formatTime(end)).SetLang("zh")
+			// 按状态精确拉取。安骑士会继续返回已处理、加白和误报记录，
+			// 但它们不应进入本系统的告警流程。
+			req := (&sas.DescribeSuspEventsRequest{}).SetCurrentPage(strconv.Itoa(page)).SetPageSize(strconv.Itoa(pageSize)).SetStatus(status).SetTimeStart(formatTime(start)).SetTimeEnd(formatTime(end)).SetLang("zh")
+			if parentType != "" {
+				req.SetParentEventTypes(parentType)
+			}
 			resp, err := account.Client.DescribeSuspEventsWithOptions(req, (&util.RuntimeOptions{}).SetConnectTimeout(5000).SetReadTimeout(30000))
 			if err != nil {
 				return nil, fmt.Errorf("describe suspicious events account=%s page=%d: %w", account.Account.Name, page, err)

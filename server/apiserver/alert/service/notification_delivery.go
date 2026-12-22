@@ -292,7 +292,11 @@ func (s *Service) sendOverflowSummary(ctx context.Context, robotID int, items []
 		total += item.Count
 		ids = append(ids, item.ID)
 		if i < 10 {
-			fmt.Fprintf(&details, "\n• %s（告警 %d，%d 次）", item.Title, item.AlertID, item.Count)
+			if item.AlertID == 0 { // 拦截告警只转发不入库
+				fmt.Fprintf(&details, "\n• %s（拦截告警，%d 次）", item.Title, item.Count)
+			} else {
+				fmt.Fprintf(&details, "\n• %s（告警 %d，%d 次）", item.Title, item.AlertID, item.Count)
+			}
 		}
 	}
 	if remaining := len(items) - 10; remaining > 0 {
