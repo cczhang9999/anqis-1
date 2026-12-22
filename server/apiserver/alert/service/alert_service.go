@@ -731,9 +731,9 @@ func (s *Service) collectAll(ctx context.Context) (err error) {
 		}
 	}()
 
-	// 拦截告警只做转发，失败不影响其他告警采集，下一轮会按原游标重试。
+	// 拦截告警只记录日志，失败不影响其他告警采集，下一轮会按原游标重试。
 	if err := s.collectBlockedEvents(ctx); err != nil {
-		logger.Errorf("forward blocked alerts failed: %v", err)
+		logger.Errorf("collect blocked alerts failed: %v", err)
 	}
 	if err := s.collectSuspEvents(ctx); err != nil {
 		return err

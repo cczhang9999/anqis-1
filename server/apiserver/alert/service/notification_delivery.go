@@ -224,6 +224,20 @@ func (s *Service) flushCollectedNotifications(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// 升级前已入队的拦截告警也只记录日志，不再发送到机器人群。
+	var failures []error
+	pending := ready[:0]
+	for _, item := range ready {
+		if item.AlertType == blockedCursor {
+			logger.Infof("queued aliyun blocked alert: %s", s.maskMessage(item.Text))
+			if err := s.cursor.AckNotifications(ctx, item.ID); err != nil {
+				failures = append(failures, err)
+			}
+			continue
+		}
+		pending = append(pending, item)
+	}
+	ready = pending
 	sort.Slice(ready, func(i, j int) bool {
 		if ready[i].Due == ready[j].Due {
 			return ready[i].ID < ready[j].ID
@@ -234,7 +248,6 @@ func (s *Service) flushCollectedNotifications(ctx context.Context) error {
 	for _, item := range ready {
 		groups[item.RobotID] = append(groups[item.RobotID], item)
 	}
-	var failures []error
 	for robotID, items := range groups {
 		slots, err := s.cursor.ReserveNotificationSlots(ctx, robotID, 0, notificationsPerGroupMinute)
 		if err != nil {
