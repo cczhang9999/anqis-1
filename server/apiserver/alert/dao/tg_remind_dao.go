@@ -23,6 +23,7 @@ func ListOverdueUnconfirmed(departmentID uint, overdueBefore, lastSeenAfter time
 		Select("security_alerts.*, "+pendingSince+" AS pending_since").
 		Joins("LEFT JOIN devices ON devices.id = security_alerts.device_id AND devices.deleted_at IS NULL").
 		Where("security_alerts.status <> ?", "confirmed").
+		Where("security_alerts.severity IN ?", []string{"medium", "suspicious", "high", "serious"}).
 		Where("security_alerts.last_seen_at >= ?", lastSeenAfter).
 		Where("(devices.department_id = ? OR security_alerts.alert_type = ?)", departmentID, "custom_incident").
 		Where(pendingSince+" <= ?", overdueBefore).
