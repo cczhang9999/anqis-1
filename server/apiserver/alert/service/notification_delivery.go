@@ -267,7 +267,14 @@ func (s *Service) flushCollectedNotifications(ctx context.Context) error {
 				failures = append(failures, err)
 			}
 		}
-		if direct < len(items) {
+		// 拦截告警需要逐条发送正文，超限的留在队列里下一分钟再发。
+		var overflow []redisstore.Notification
+		for _, item := range items[direct:] {
+			if item.AlertType != blockedCursor {
+				overflow = append(overflow, item)
+			}
+		}
+		if len(overflow) > 0 {
 			reserved, err := s.cursor.ReserveNotificationSlots(ctx, robotID, 1, notificationsPerGroupMinute)
 			if err != nil {
 				failures = append(failures, err)
@@ -276,7 +283,7 @@ func (s *Service) flushCollectedNotifications(ctx context.Context) error {
 			if reserved == 0 {
 				continue
 			}
-			if err := s.sendOverflowSummary(ctx, robotID, items[direct:]); err != nil {
+			if err := s.sendOverflowSummary(ctx, robotID, overflow); err != nil {
 				failures = append(failures, err)
 			}
 		}
@@ -292,11 +299,7 @@ func (s *Service) sendOverflowSummary(ctx context.Context, robotID int, items []
 		total += item.Count
 		ids = append(ids, item.ID)
 		if i < 10 {
-			if item.AlertID == 0 { // 拦截告警只转发不入库
-				fmt.Fprintf(&details, "\n• %s（拦截告警，%d 次）", item.Title, item.Count)
-			} else {
-				fmt.Fprintf(&details, "\n• %s（告警 %d，%d 次）", item.Title, item.AlertID, item.Count)
-			}
+			fmt.Fprintf(&details, "\n• %s（告警 %d，%d 次）", item.Title, item.AlertID, item.Count)
 		}
 	}
 	if remaining := len(items) - 10; remaining > 0 {

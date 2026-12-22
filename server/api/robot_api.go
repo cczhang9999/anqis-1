@@ -37,14 +37,6 @@ func (n *Notifier) Enabled() bool {
 	return n != nil && n.cfg.Enabled
 }
 
-// SecurityRobotID 返回安全组告警群的 im_id，未配置时为 0。
-func (n *Notifier) SecurityRobotID() int {
-	if n == nil {
-		return 0
-	}
-	return n.cfg.SecurityRobotID
-}
-
 func (n *Notifier) Notify(ctx context.Context, robotID int, text string) error {
 	if !n.Enabled() {
 		return fmt.Errorf("机器人通知robot:enabled未启用")
