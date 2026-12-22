@@ -14,8 +14,8 @@ const (
 	blockedCursor = "blocked_event"
 	// 安全组告警群的机器人 ID。
 	securityRobotID = 50
-	// 告警可能在“自动拦截中”停留一段时间，每轮至少回看这么久，重复记录由去重拦掉。
-	blockedLookback = 30 * time.Minute
+	// 首次上线只回看一小段时间，避免把历史拦截记录一次性刷进群。
+	blockedInitialWindow = 10 * time.Minute
 	// 同一事件同一发生时间在此期间内只转发一次。
 	blockedClaimTTL = 24 * time.Hour
 )
@@ -31,9 +31,8 @@ func (s *Service) collectBlockedEvents(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// 首次运行只回看 blockedLookback；停机较久时从上次游标继续。
-	if lookback := end - blockedLookback.Milliseconds(); !found || start > lookback {
-		start = lookback
+	if !found {
+		start = end - blockedInitialWindow.Milliseconds()
 	}
 	events, err := s.clients.PullBlockedEvents(ctx, alertPageSize, alertMaxPages, start, end)
 	if err != nil {
