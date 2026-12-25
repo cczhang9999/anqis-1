@@ -224,20 +224,7 @@ func (s *Service) flushCollectedNotifications(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// 升级前已入队的拦截告警也只记录日志，不再发送到机器人群。
 	var failures []error
-	pending := ready[:0]
-	for _, item := range ready {
-		if item.AlertType == blockedCursor {
-			logger.Infof("queued aliyun blocked alert: %s", s.maskMessage(item.Text))
-			if err := s.cursor.AckNotifications(ctx, item.ID); err != nil {
-				failures = append(failures, err)
-			}
-			continue
-		}
-		pending = append(pending, item)
-	}
-	ready = pending
 	sort.Slice(ready, func(i, j int) bool {
 		if ready[i].Due == ready[j].Due {
 			return ready[i].ID < ready[j].ID
@@ -246,6 +233,9 @@ func (s *Service) flushCollectedNotifications(ctx context.Context) error {
 	})
 	groups := make(map[int][]redisstore.Notification)
 	for _, item := range ready {
+		if item.AlertType == blockedCursor {
+			item.RobotID = securityRobotID
+		}
 		groups[item.RobotID] = append(groups[item.RobotID], item)
 	}
 	for robotID, items := range groups {
@@ -260,6 +250,17 @@ func (s *Service) flushCollectedNotifications(ctx context.Context) error {
 		direct := len(items)
 		if slots < len(items) {
 			direct = slots - 1
+			// 所有超限项都是拦截告警时不需要预留汇总名额。
+			allBlocked := true
+			for _, item := range items[direct:] {
+				if item.AlertType != blockedCursor {
+					allBlocked = false
+					break
+				}
+			}
+			if allBlocked {
+				direct = slots
+			}
 		}
 		for _, item := range items[:direct] {
 			message := item.Text

@@ -6,16 +6,23 @@ import (
 	"time"
 
 	"xops-aegis-guard/logger"
+	"xops-aegis-guard/pkg/aliyun"
+	"xops-aegis-guard/pkg/redisstore"
 )
 
 const (
-	blockedCursor = "blocked_event"
+	blockedCursor   = "blocked_event"
+	securityRobotID = 50
+	blockedClaimTTL = 24 * time.Hour
 	// 首次上线只回看一小段时间，避免把历史拦截记录一次性刷进群。
 	blockedInitialWindow = 10 * time.Minute
 )
 
-// collectBlockedEvents 只记录精准防御自动拦截的告警，不发送通知或入库。
+// collectBlockedEvents 将自动拦截告警逐条转发给安全组，不写入待确认告警。
 func (s *Service) collectBlockedEvents(ctx context.Context) error {
+	if !s.notifier.Enabled() {
+		return nil
+	}
 	start, end, found, err := s.cursor.Window(blockedCursor, time.Now())
 	if err != nil {
 		return err
@@ -32,7 +39,18 @@ func (s *Service) collectBlockedEvents(ctx context.Context) error {
 			return err
 		}
 		payload := alertPayloadMap(s.mask(item.Payload))
-		logger.Infof("aliyun blocked alert: %s", s.maskMessage(buildBlockedAlertMessage(item, payload)))
+		message := s.maskMessage(buildBlockedAlertMessage(item, payload))
+		logger.Infof("aliyun blocked alert: %s", message)
+		eventID := firstNonEmptyMessage(item.ProviderID, item.UniqueInfo)
+		claim := makeFingerprint(blockedCursor, item.AccountType, eventID, item.UUID, item.Title,
+			firstNonEmptyMessage(item.LastTime, item.OccurrenceTime))
+		notice := redisstore.Notification{
+			ID: makeFingerprint(claim, time.Now().UnixNano()), AlertType: blockedCursor,
+			RobotID: securityRobotID, Title: item.Title, Text: message,
+		}
+		if err := s.cursor.QueueNotification(ctx, notice, claim, "", false, blockedClaimTTL, 0); err != nil {
+			return err
+		}
 	}
 	logger.Infof("aliyun blocked alerts collected: count=%d", len(events))
 	return s.commitCursor(ctx, blockedCursor, end, len(events))

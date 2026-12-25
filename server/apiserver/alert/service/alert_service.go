@@ -731,7 +731,7 @@ func (s *Service) collectAll(ctx context.Context) (err error) {
 		}
 	}()
 
-	// 拦截告警只记录日志，失败不影响其他告警采集，下一轮会按原游标重试。
+	// 拦截告警采集失败不影响其他告警，下一轮会按原游标重试。
 	if err := s.collectBlockedEvents(ctx); err != nil {
 		logger.Errorf("collect blocked alerts failed: %v", err)
 	}
@@ -2023,13 +2023,17 @@ func incidentAlertContentLines(alert map[string]any) []string {
 	content := incidentAlertContent(alert)
 
 	lines := make([]string, 0, 12)
-	username := findValue(content, "username", "user_name", "UserName")
+	username := findValue(content, "username", "user_name", "UserName", "src_username")
 	command := findValue(content, "Command", "Cmdline", "CmdLine", "CommandLine", "ProcessCommandLine", "cmdline", "command_line", "dump_cmdline")
 	if command == "" {
 		command = commandChainText(content["cmd_chain"])
 	}
+	if command == "" {
+		command = commandChainText(content["src_cmd_chain"])
+	}
 	postCommand := findValue(content, "post_cmdline")
-	processPath := findValue(content, "proc_path", "process_path", "ProcessPath")
+	processPath := findValue(content, "proc_path", "process_path", "ProcessPath", "src_proc_path")
+	destinationPort := findValue(content, "dst_port")
 	parentProcessPath := findValue(content, "parent_proc_path", "parent_process_path", "ParentProcessPath")
 	workingDirectory := findValue(content, "cwd", "working_directory", "WorkingDirectory")
 	detectionReason := findValue(content, "detection_reason", "DetectionReason")
@@ -2047,6 +2051,9 @@ func incidentAlertContentLines(alert map[string]any) []string {
 	}
 	if usefulIncidentValue(processPath) != "" {
 		lines = append(lines, "进程路径："+messageValue(processPath))
+	}
+	if usefulIncidentValue(destinationPort) != "" {
+		lines = append(lines, "目标端口："+messageValue(destinationPort))
 	}
 	if usefulIncidentValue(parentProcessPath) != "" {
 		lines = append(lines, "父进程路径："+messageValue(parentProcessPath))
@@ -2102,7 +2109,7 @@ func uniqueIncidentLines(lines []string) []string {
 
 func commandChainText(value any) string {
 	commands := make([]string, 0)
-	for _, item := range mapSlice(value) {
+	for _, item := range jsonObjectList(value) {
 		keys := make([]string, 0, len(item))
 		for key := range item {
 			keys = append(keys, key)
