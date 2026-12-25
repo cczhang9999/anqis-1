@@ -96,3 +96,9 @@ TG 属于外部渠道，推送前对消息统一脱敏（`alert/service/tg_mask.
 | 实例 ID、UUID | `i-****`、保留前 4 位 |
 
 TG 消息不附带值班人员 @，避免暴露其他渠道的账号。
+
+## 主机防护盘点与 Excel 下载
+
+前端入口为「报表 → 主机防护盘点」，路径为 `/#/aegis/protection-report`。在 SSO 中配置页面权限 `aegis-protection-report`，通过已验证 SSO 令牌的网关发布 `GET /v1/device-protection-report`。管理员可下载在线主机报表。
+
+服务采集已配置 AQS / ULT 账号可见的服务器和防护生效名单。名单包含主机 UUID 时显示已生效。名单未包含主机或查询失败时显示待核实。资产分页失败时阻止下载并返回追踪编号。Redis 限制跨副本并发采集，服务端请求上限 110 秒，网关超时需覆盖该时长。

@@ -38,7 +38,8 @@ type incidentAlertCacheEntry struct {
 }
 
 type Clients struct {
-	Accounts []AccountClient
+	Accounts           []AccountClient
+	configuredAccounts []AccountClient
 
 	incidentAssetMu    sync.Mutex
 	incidentAssetCache map[string]incidentAssetCacheEntry
@@ -52,7 +53,8 @@ func NewClients(conf []config.Aliyun) (*Clients, error) {
 		if !isSupportedAccountType(account.Type) {
 			continue
 		}
-		if strings.TrimSpace(account.Type) == "" || strings.TrimSpace(account.AccessKey) == "" || strings.TrimSpace(account.AccessKeySecret) == "" {
+		out.configuredAccounts = append(out.configuredAccounts, AccountClient{Account: account})
+		if strings.TrimSpace(account.AccessKey) == "" || strings.TrimSpace(account.AccessKeySecret) == "" {
 			continue
 		}
 		cfg := &openapi.Config{}
@@ -81,7 +83,9 @@ func NewClients(conf []config.Aliyun) (*Clients, error) {
 		if err != nil {
 			return nil, fmt.Errorf("create cloud siem api client %s: %w", account.Name, err)
 		}
-		out.Accounts = append(out.Accounts, AccountClient{Account: account, Client: client, SIEM: siemClient, SIEMAPI: siemAPI})
+		initialized := AccountClient{Account: account, Client: client, SIEM: siemClient, SIEMAPI: siemAPI}
+		out.Accounts = append(out.Accounts, initialized)
+		out.configuredAccounts[len(out.configuredAccounts)-1] = initialized
 	}
 	out.incidentAssetCache = make(map[string]incidentAssetCacheEntry)
 	out.incidentAlertCache = make(map[string]incidentAlertCacheEntry)

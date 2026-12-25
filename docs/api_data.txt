@@ -26,3 +26,4 @@
 安骑士告警分组系统-部门告警群配置-列表 /api/aegis/v1/departmentlist GET
 安骑士告警分组系统-部门告警群配置-未分组设置 /api/aegis/v1/department-fallback GET
 安骑士告警分组系统-部门告警群配置-保存未分组设置 /api/aegis/v1/department-fallback PUT
+安骑士告警分组系统-主机防护盘点-下载 /api/aegisguard/v1/device-protection-report GET

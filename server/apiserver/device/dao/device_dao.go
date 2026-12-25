@@ -136,6 +136,22 @@ func All() ([]model.Device, error) {
 	return rows, err
 }
 
+type ProtectionReportDepartment struct {
+	AccountType    string
+	AliyunUUID     string
+	DepartmentID   uint
+	DepartmentName string
+}
+
+func ProtectionReportDepartments(ctx context.Context) ([]ProtectionReportDepartment, error) {
+	var rows []ProtectionReportDepartment
+	err := db.GetOrm().WithContext(ctx).Model(&model.Device{}).
+		Select("devices.account_type, devices.aliyun_uuid, devices.department_id, COALESCE(departments.name, '') AS department_name").
+		Joins("LEFT JOIN departments ON departments.id = devices.department_id AND departments.deleted_at IS NULL").
+		Where("devices.provider = ?", "aliyun").Scan(&rows).Error
+	return rows, err
+}
+
 // ListByDepartments 返回这些部门下的主机，以及未分组主机。部门列表为空时不查表。
 func ListByDepartments(departmentIDs []uint) ([]model.Device, error) {
 	if len(departmentIDs) == 0 {
