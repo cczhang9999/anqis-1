@@ -13,9 +13,8 @@ import (
 
 const alertCleanupBatchSize = 500
 
-// CleanupConfirmedBefore permanently removes fully confirmed alerts whose last
-// confirmation is strictly before the cutoff, together with their occurrences.
-// Each batch commits independently so large backlogs do not hold one long transaction.
+// CleanupConfirmedBefore 永久删除最后确认时间早于截止时间的已全部确认告警及其发生明细。
+// 每批独立提交，避免积压数据较多时长时间占用事务。
 func CleanupConfirmedBefore(ctx context.Context, before time.Time) (int64, error) {
 	return cleanupConfirmedBefore(db.GetOrm().WithContext(ctx), before)
 }
@@ -26,8 +25,8 @@ func cleanupConfirmedBefore(orm *gorm.DB, before time.Time) (int64, error) {
 		var deleted int64
 		err := orm.Transaction(func(tx *gorm.DB) error {
 			var ids []uint
-			// Collection and confirmation also lock the aggregate before changing
-			// occurrences. Keep that order so an alert cannot reopen during deletion.
+			// 采集和确认操作也会先锁定聚合告警，再修改发生明细。
+			// 保持相同的加锁顺序，避免删除过程中告警重新变为待确认状态。
 			if err := tx.Model(&model.SecurityAlert{}).
 				Clauses(clause.Locking{Strength: "UPDATE"}).
 				Where("status = ? AND pending_count = 0 AND confirmed_at < ?", "confirmed", before).
