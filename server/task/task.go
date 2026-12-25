@@ -11,14 +11,16 @@ import (
 
 	"xops-aegis-guard/logger"
 	"xops-aegis-guard/pkg/redisstore"
+	alertdao "xops-aegis-guard/server/apiserver/alert/dao"
 	alertservice "xops-aegis-guard/server/apiserver/alert/service"
 	"xops-aegis-guard/server/apiserver/assignmentnotice"
 )
 
 const (
-	alertSchedule  = "0 * * * * *"   // 每分钟第 0 秒
-	deviceSchedule = "0 */5 * * * *" // 每 5 分钟第 0 秒
-	tgSchedule     = "0 */5 * * * *"
+	alertSchedule        = "0 * * * * *"   // 每分钟第 0 秒
+	deviceSchedule       = "0 */5 * * * *" // 每 5 分钟第 0 秒
+	tgSchedule           = "0 */5 * * * *"
+	alertCleanupSchedule = "0 0 2 * * *" // 每天凌晨 2 点
 )
 
 // StartJob starts all in-process scheduled jobs, matching the
@@ -37,12 +39,30 @@ func StartJob() *cron.Cron {
 	if _, err := scheduler.AddFunc(tgSchedule, remindTG); err != nil {
 		logger.Errorf("register tg remind task failed: %v", err)
 	}
+	if _, err := scheduler.AddFunc(alertCleanupSchedule, cleanupConfirmedAlerts); err != nil {
+		logger.Errorf("register alert cleanup task failed: %v", err)
+	}
 	scheduler.Start()
-	logger.Infof("internal task scheduler started: alert_schedule=%s device_schedule=%s", alertSchedule, deviceSchedule)
+	logger.Infof("internal task scheduler started: alert_schedule=%s device_schedule=%s alert_cleanup_schedule=%s", alertSchedule, deviceSchedule, alertCleanupSchedule)
 	return scheduler
 }
 
 var syncing atomic.Bool
+
+func cleanupConfirmedAlerts() {
+	err := redisstore.New().WithRenewingLock(context.Background(), "alert-cleanup", 5*time.Minute, func(ctx context.Context) error {
+		started := time.Now()
+		before := started.AddDate(0, -3, 0)
+		deleted, err := alertdao.CleanupConfirmedBefore(ctx, before)
+		logger.Infof("alert cleanup task: before=%s deleted=%d duration=%s", before.Format(time.RFC3339), deleted, time.Since(started))
+		return err
+	})
+	if errors.Is(err, redisstore.ErrLockHeld) {
+		logger.Info("alert cleanup task skipped: previous round still running")
+	} else if err != nil {
+		logger.Errorf("alert cleanup task failed: %v", err)
+	}
+}
 
 func collectAlerts() {
 	if err := alertservice.CollectNow(); errors.Is(err, redisstore.ErrLockHeld) {
