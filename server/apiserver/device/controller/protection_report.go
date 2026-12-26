@@ -32,12 +32,6 @@ func downloadProtectionReport(export protectionExporter) gin.HandlerFunc {
 			ctx.JSON(http.StatusUnauthorized, gin.H{"message": "请登录后下载报表"})
 			return
 		}
-		if operator.Is_super != 1 {
-			logger.Warnf("protection report actor=%d result=forbidden", userID)
-			ctx.JSON(http.StatusForbidden, gin.H{"message": "没有全量主机防护报表导出权限"})
-			return
-		}
-
 		traceID, err := protectionReportID()
 		if err != nil {
 			logger.Errorf("protection report actor=%d result=trace_id_failed: %v", userID, err)
